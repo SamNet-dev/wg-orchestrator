@@ -7,20 +7,23 @@
 #   curl -sSL https://raw.githubusercontent.com/SamNet-dev/wg-orchestrator/main/install.sh | sudo bash
 #   wget -qO- https://raw.githubusercontent.com/SamNet-dev/wg-orchestrator/main/install.sh | sudo bash
 #
-# Options:
+# Options (with a pipe: ... | sudo bash -s -- --zero-touch):
 #   --zero-touch, -z    Skip interactive prompts (auto-configure)
 #   --branch BRANCH     Install from a specific branch (default: main)
+#   --download-only     Replace the program files and stop (used by samnet --update)
+#
+# Safe to run again: client configs and settings are never touched here.
 # ══════════════════════════════════════════════════════════════════════════════
 
 set -euo pipefail
 
-# Configuration
 REPO_URL="https://github.com/SamNet-dev/wg-orchestrator.git"
 INSTALL_DIR="/opt/samnet"
 BRANCH="${SAMNET_BRANCH:-main}"
 ZERO_TOUCH=false
+DOWNLOAD_ONLY=false
+NEW_DIR=""
 
-# Colors
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
@@ -28,197 +31,152 @@ CYAN='\033[0;36m'
 BOLD='\033[1m'
 RESET='\033[0m'
 
-# Parse arguments
-while [[ $# -gt 0 ]]; do
-    case "$1" in
-        --zero-touch|-z) ZERO_TOUCH=true; shift ;;
-        --branch) 
-            if [[ -z "${2:-}" || "${2:-}" == -* ]]; then
-                echo -e "${RED}ERROR: --branch requires a value${RESET}"
-                exit 1
-            fi
-            BRANCH="$2"; shift 2 
-            ;;
-        *) shift ;;
-    esac
-done
+ok()   { echo -e "       ${GREEN}✓${RESET} $1"; }
+warn() { echo -e "       ${YELLOW}$1${RESET}"; }
+die()  { echo -e "${RED}ERROR: $1${RESET}" >&2; [[ -z "${2:-}" ]] || echo -e "       $2" >&2; exit 1; }
 
-echo ""
-echo -e "${CYAN}${BOLD}"
-echo "╔════════════════════════════════════════════════════════════════════════════╗"
-echo "║                                                                            ║"
-echo "║   ███████╗ █████╗ ███╗   ███╗███╗   ██╗███████╗████████╗     ██╗    ██╗ ██████╗  ║"
-echo "║   ██╔════╝██╔══██╗████╗ ████║████╗  ██║██╔════╝╚══██╔══╝     ██║    ██║██╔════╝  ║"
-echo "║   ███████╗███████║██╔████╔██║██╔██╗ ██║█████╗     ██║        ██║ █╗ ██║██║  ███╗ ║"
-echo "║   ╚════██║██╔══██║██║╚██╔╝██║██║╚██╗██║██╔══╝     ██║        ██║███╗██║██║   ██║ ║"
-echo "║   ███████║██║  ██║██║ ╚═╝ ██║██║ ╚████║███████╗   ██║        ╚███╔███╔╝╚██████╔╝ ║"
-echo "║   ╚══════╝╚═╝  ╚═╝╚═╝     ╚═╝╚═╝  ╚═══╝╚══════╝   ╚═╝         ╚══╝╚══╝  ╚═════╝  ║"
-echo "║                                                                            ║"
-echo "║                    One-Line Installer                                      ║"
-echo "║                                                                            ║"
-echo "╚════════════════════════════════════════════════════════════════════════════╝"
-echo -e "${RESET}"
-echo ""
-
-# ─── Root Check ───────────────────────────────────────────────────────────────
-if [[ $EUID -ne 0 ]]; then
-    echo -e "${RED}ERROR: This installer must be run as root.${RESET}"
-    echo ""
-    echo "  Try: curl -sSL ... | ${BOLD}sudo${RESET} bash"
-    echo ""
-    exit 1
-fi
-
-# ─── OS Detection ─────────────────────────────────────────────────────────────
-echo -e "${CYAN}[1/4]${RESET} Detecting system..."
-
-if [[ ! -f /etc/os-release ]]; then
-    echo -e "${RED}ERROR: Cannot detect OS. /etc/os-release not found.${RESET}"
-    exit 1
-fi
-
-source /etc/os-release
-case "$ID" in
-    debian|ubuntu|raspbian)
-        echo -e "       ${GREEN}✓${RESET} Detected: ${BOLD}$PRETTY_NAME${RESET}"
-        PKG_MGR="apt-get"
-        PKG_INSTALL="apt-get install -y -qq"
-        ;;
-    fedora|rhel|centos|rocky|almalinux)
-        echo -e "       ${GREEN}✓${RESET} Detected: ${BOLD}$PRETTY_NAME${RESET}"
-        PKG_MGR="dnf"
-        PKG_INSTALL="dnf install -y -q"
-        ;;
-    alpine)
-        echo -e "       ${GREEN}✓${RESET} Detected: ${BOLD}$PRETTY_NAME${RESET}"
-        PKG_MGR="apk"
-        PKG_INSTALL="apk add --quiet"
-        ;;
-    *)
-        echo -e "${YELLOW}WARNING: Untested OS: $ID. Assuming apt-get...${RESET}"
-        PKG_MGR="apt-get"
-        PKG_INSTALL="apt-get install -y -qq"
-        ;;
-esac
-
-# ─── Dependencies ─────────────────────────────────────────────────────────────
-echo -e "${CYAN}[2/4]${RESET} Checking dependencies..."
-
-install_pkg() {
-    local cmd="$1"
-    local pkg="$2"
-    if ! command -v "$cmd" &>/dev/null; then
-        echo -e "       Installing $pkg..."
-        # Update package cache
-        if [[ "$PKG_MGR" == "apt-get" ]]; then
-            apt-get update -qq 2>/dev/null || true
-        elif [[ "$PKG_MGR" == "dnf" ]]; then
-            dnf makecache -q 2>/dev/null || true
-        elif [[ "$PKG_MGR" == "apk" ]]; then
-            apk update --quiet 2>/dev/null || true
-        fi
-        # Install package
-        $PKG_INSTALL "$pkg" >/dev/null 2>&1 || true
-        
-        # Verify installation succeeded
-        if ! command -v "$cmd" &>/dev/null; then
-            echo -e "${RED}ERROR: Failed to install $pkg${RESET}"
-            echo -e "       Try manually: sudo $PKG_INSTALL $pkg"
-            exit 1
-        fi
-    fi
+parse_args() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --zero-touch|-z) ZERO_TOUCH=true; shift ;;
+            --download-only) DOWNLOAD_ONLY=true; shift ;;
+            --branch)
+                [[ -n "${2:-}" && "${2:-}" != -* ]] || die "--branch requires a value"
+                BRANCH="$2"; shift 2
+                ;;
+            *) die "Unknown option: $1" "Options: --zero-touch, --branch BRANCH, --download-only" ;;
+        esac
+    done
 }
 
-install_pkg git git
-install_pkg curl curl
-
-echo -e "       ${GREEN}✓${RESET} Dependencies ready"
-
-# ─── Download/Update ──────────────────────────────────────────────────────────
-echo -e "${CYAN}[3/4]${RESET} Downloading SamNet-WG..."
-
-if [[ -d "$INSTALL_DIR/.git" ]]; then
-    echo -e "       Existing installation found. Updating..."
-    cd "$INSTALL_DIR"
-    git fetch origin "$BRANCH" --quiet 2>/dev/null || true
-    git reset --hard "origin/$BRANCH" --quiet 2>/dev/null || {
-        echo -e "${YELLOW}       Git update failed. Re-cloning...${RESET}"
-        cd /
-        rm -rf "$INSTALL_DIR"
-        git clone --depth 1 --branch "$BRANCH" "$REPO_URL" "$INSTALL_DIR" --quiet || {
-            echo -e "${RED}ERROR: Failed to clone repository.${RESET}"
-            echo -e "       Check: Internet connection, branch name '$BRANCH'"
-            exit 1
-        }
-    }
-else
-    # Fresh install - but preserve existing data if present
-    preserved_clients=""
-    
-    # Preserve client configs if they exist
-    if [[ -d "$INSTALL_DIR/clients" ]]; then
-        echo -e "       ${YELLOW}Preserving existing client configs...${RESET}"
-        preserved_clients="/tmp/samnet-clients-backup-$$"
-        cp -a "$INSTALL_DIR/clients" "$preserved_clients"
-    fi
-    
-    rm -rf "$INSTALL_DIR" 2>/dev/null || true
-    
-    if ! git clone --depth 1 --branch "$BRANCH" "$REPO_URL" "$INSTALL_DIR" --quiet; then
-        echo -e "${RED}ERROR: Failed to clone repository.${RESET}"
-        echo -e "       Check: Internet connection, branch name '$BRANCH'"
-        # Restore clients if we backed them up
-        if [[ -n "$preserved_clients" && -d "$preserved_clients" ]]; then
-            mkdir -p "$INSTALL_DIR/clients"
-            cp -a "$preserved_clients/"* "$INSTALL_DIR/clients/" 2>/dev/null || true
-            rm -rf "$preserved_clients"
-        fi
-        exit 1
-    fi
-    
-    # Restore preserved clients
-    if [[ -n "$preserved_clients" && -d "$preserved_clients" ]]; then
-        mkdir -p "$INSTALL_DIR/clients"
-        cp -a "$preserved_clients/"* "$INSTALL_DIR/clients/" 2>/dev/null || true
-        rm -rf "$preserved_clients"
-        echo -e "       ${GREEN}✓${RESET} Client configs restored"
-    fi
-fi
-
-echo -e "       ${GREEN}✓${RESET} Downloaded to ${BOLD}$INSTALL_DIR${RESET}"
-
-# ─── Setup ────────────────────────────────────────────────────────────────────
-echo -e "${CYAN}[4/4]${RESET} Setting up..."
-
-# Make executable
-chmod +x "$INSTALL_DIR/samnet.sh"
-
-# Create symlink for easy access (remove if it's a directory)
-[[ -d /usr/local/bin/samnet ]] && rm -rf /usr/local/bin/samnet
-ln -sf "$INSTALL_DIR/samnet.sh" /usr/local/bin/samnet
-
-echo -e "       ${GREEN}✓${RESET} Command ${BOLD}samnet${RESET} is now available"
-
-# ─── Launch ───────────────────────────────────────────────────────────────────
-echo ""
-echo -e "${GREEN}${BOLD}Download complete!${RESET}"
-echo ""
-
-if [[ "$ZERO_TOUCH" == "true" ]]; then
-    echo -e "${CYAN}Starting zero-touch installation...${RESET}"
+show_banner() {
     echo ""
-    exec "$INSTALL_DIR/samnet.sh" --zero-touch </dev/tty
-else
-    echo -e "${CYAN}Launching interactive setup...${RESET}"
-    echo -e "You'll be guided through:"
-    echo -e "  • Subnet configuration"
-    echo -e "  • Web UI or CLI-only mode"
-    echo -e "  • Firewall settings"
-    echo -e "  • First peer creation"
+    echo -e "${CYAN}${BOLD}"
+    echo "╔════════════════════════════════════════════════════════════════════════════╗"
+    echo "║                                                                            ║"
+    echo "║   ███████╗ █████╗ ███╗   ███╗███╗   ██╗███████╗████████╗     ██╗    ██╗ ██████╗  ║"
+    echo "║   ██╔════╝██╔══██╗████╗ ████║████╗  ██║██╔════╝╚══██╔══╝     ██║    ██║██╔════╝  ║"
+    echo "║   ███████╗███████║██╔████╔██║██╔██╗ ██║█████╗     ██║        ██║ █╗ ██║██║  ███╗ ║"
+    echo "║   ╚════██║██╔══██║██║╚██╔╝██║██║╚██╗██║██╔══╝     ██║        ██║███╗██║██║   ██║ ║"
+    echo "║   ███████║██║  ██║██║ ╚═╝ ██║██║ ╚████║███████╗   ██║        ╚███╔███╔╝╚██████╔╝ ║"
+    echo "║   ╚══════╝╚═╝  ╚═╝╚═╝     ╚═╝╚═╝  ╚═══╝╚══════╝   ╚═╝         ╚══╝╚══╝  ╚═════╝  ║"
+    echo "║                                                                            ║"
+    echo "║                    One-Line Installer                                      ║"
+    echo "║                                                                            ║"
+    echo "╚════════════════════════════════════════════════════════════════════════════╝"
+    echo -e "${RESET}"
     echo ""
-    echo -e "${BOLD}Press Enter to continue...${RESET}"
-    # Read from /dev/tty to work even when script is piped
-    read -r < /dev/tty 2>/dev/null || true
-    # Launch with stdin from tty so TUI can receive keyboard input
-    exec "$INSTALL_DIR/samnet.sh" </dev/tty
-fi
+}
+
+detect_os() {
+    local ID="" ID_LIKE="" PRETTY_NAME=""
+    [[ -f /etc/os-release ]] || die "Cannot detect OS. /etc/os-release not found."
+    # shellcheck disable=SC1091
+    source /etc/os-release
+    case " $ID $ID_LIKE " in
+        *" debian "*|*" ubuntu "*|*" raspbian "*) command -v apt-get &>/dev/null && PKG_MGR="apt-get" ;;
+        *" rhel "*|*" fedora "*|*" centos "*)     command -v dnf &>/dev/null && PKG_MGR="dnf" ;;
+    esac
+    [[ -n "${PKG_MGR:-}" ]] || die "${PRETTY_NAME:-This system} is not supported. Nothing was changed." \
+        "Supported: Debian, Ubuntu, Raspberry Pi OS, Fedora, RHEL, Rocky, AlmaLinux and systems based on them."
+    ok "Detected: ${BOLD}${PRETTY_NAME:-$ID}${RESET}"
+}
+
+install_pkg() {
+    local pkg="$1" log
+    command -v "$pkg" &>/dev/null && return 0
+    echo "       Installing $pkg..."
+    if [[ "$PKG_MGR" == "apt-get" ]]; then
+        apt-get -o DPkg::Lock::Timeout=120 update -qq &>/dev/null || true
+        log=$(DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y -qq "$pkg" 2>&1) || true
+    else
+        log=$(dnf install -y -q "$pkg" 2>&1) || true
+    fi
+    command -v "$pkg" &>/dev/null || { tail -n 5 <<< "$log" >&2; die "Failed to install $pkg"; }
+}
+
+# Downloads to a temporary folder first; nothing changes until that is complete.
+# Then only files that belong to the program are replaced. clients/, credentials
+# and anything else in the folder are not moved, so running containers keep them too.
+download() {
+    local path name
+    mkdir -p "$INSTALL_DIR"
+    exec 9>"$INSTALL_DIR/.install.lock"
+    flock -n 9 || die "Another install or update is running."
+    rm -rf "$INSTALL_DIR"/.new.??????    # left over from an interrupted run
+
+    NEW_DIR=$(mktemp -d "$INSTALL_DIR/.new.XXXXXX")
+    trap 'rm -rf "${NEW_DIR:?}"' EXIT
+    GIT_TERMINAL_PROMPT=0 git clone --depth 1 --branch "$BRANCH" --quiet "$REPO_URL" "$NEW_DIR/src" </dev/null 9>&- \
+        || die "Download failed. Nothing was changed." "Check: Internet connection, branch name '$BRANCH'"
+    if [[ ! -d "$NEW_DIR/src/services" ]] || ! bash -n "$NEW_DIR/src/samnet.sh"; then
+        die "The download is incomplete. Nothing was changed."
+    fi
+    chmod 755 "$NEW_DIR/src/samnet.sh"
+
+    mkdir "$NEW_DIR/old"
+    for path in "$NEW_DIR/src"/* "$NEW_DIR/src"/.[!.]*; do
+        name="${path##*/}"
+        [[ -e "$path" && "$name" != "clients" && "$name" != "samnet.sh" ]] || continue
+        if [[ -e "$INSTALL_DIR/$name" || -L "$INSTALL_DIR/$name" ]]; then mv "$INSTALL_DIR/$name" "$NEW_DIR/old/"; fi
+        mv "$path" "$INSTALL_DIR/$name"
+    done
+    mv -f "$NEW_DIR/src/samnet.sh" "$INSTALL_DIR/samnet.sh"
+    ok "Downloaded to ${BOLD}$INSTALL_DIR${RESET}"
+}
+
+link_command() {
+    # v1.0.4 kept a second copy here that updates never reached
+    ln -sfn samnet.sh "$INSTALL_DIR/samnet"
+    if [[ -d /usr/local/bin/samnet && ! -L /usr/local/bin/samnet ]]; then
+        rmdir /usr/local/bin/samnet || die "/usr/local/bin/samnet is a folder with files in it. Move it away and try again."
+    fi
+    ln -sfn "$INSTALL_DIR/samnet.sh" /usr/local/bin/samnet
+    ok "Command ${BOLD}samnet${RESET} is now available"
+}
+
+# In a function, so a download of this script that breaks off halfway runs nothing.
+main() {
+    parse_args "$@"
+    [[ $EUID -eq 0 ]] || die "This installer must be run as root." "Try: curl -sSL ... | ${BOLD}sudo${RESET} bash"
+    if [[ "$ZERO_TOUCH" == "false" && "$DOWNLOAD_ONLY" == "false" ]] && ! { : </dev/tty; } 2>/dev/null; then
+        die "No terminal for the guided setup. Nothing was changed." "For an unattended install add: --zero-touch"
+    fi
+
+    [[ "$DOWNLOAD_ONLY" == "true" ]] || show_banner
+    echo -e "${CYAN}[1/4]${RESET} Detecting system..."
+    detect_os
+    echo -e "${CYAN}[2/4]${RESET} Checking dependencies..."
+    install_pkg git
+    install_pkg curl
+    ok "Dependencies ready"
+    echo -e "${CYAN}[3/4]${RESET} Downloading SamNet-WG..."
+    download
+    echo -e "${CYAN}[4/4]${RESET} Setting up..."
+    link_command
+
+    # exec below does not run the EXIT trap
+    rm -rf "${NEW_DIR:?}"; trap - EXIT
+    exec 9>&-
+    [[ "$DOWNLOAD_ONLY" == "false" ]] || exit 0
+
+    echo ""
+    echo -e "${GREEN}${BOLD}Download complete!${RESET}"
+    echo ""
+    if [[ "$ZERO_TOUCH" == "true" ]]; then
+        echo -e "${CYAN}Starting zero-touch installation...${RESET}"
+        echo ""
+        exec "$INSTALL_DIR/samnet.sh" --zero-touch </dev/null
+    fi
+    # stdin is the script itself when piped, so read keys from the terminal
+    if [[ -f /etc/wireguard/wg0.conf ]]; then
+        echo -e "${BOLD}Press Enter to open the menu...${RESET}"
+        read -r </dev/tty || true
+        exec "$INSTALL_DIR/samnet.sh" </dev/tty
+    fi
+    echo -e "${BOLD}Press Enter to start the guided setup...${RESET}"
+    read -r </dev/tty || true
+    exec "$INSTALL_DIR/samnet.sh" --interactive </dev/tty
+}
+
+main "$@"

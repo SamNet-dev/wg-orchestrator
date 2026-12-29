@@ -7,7 +7,6 @@ import (
 	"encoding/base64"
 	"net"
 	"net/http"
-	"strings"
 	"sync"
 	"time"
 )
@@ -73,7 +72,7 @@ func ensureCSRFCookie(w http.ResponseWriter, r *http.Request) {
 			Value:    token,
 			Path:     "/",
 			HttpOnly: false, // Must be readable by JS
-			Secure:   r.TLS != nil,
+			Secure:   IsHTTPS(r),
 			SameSite: http.SameSiteStrictMode,
 			MaxAge:   86400, // 24 hours
 		})
@@ -98,7 +97,7 @@ type BoundedRateLimiter struct {
 }
 
 var globalLimiter = NewBoundedRateLimiter(100000, 300, time.Minute) // 100k IPs max, 300 req/min
-var loginLimiter = NewBoundedRateLimiter(10000, 5, time.Minute)    // 10k IPs max, 5 login attempts/min
+var loginLimiter = NewBoundedRateLimiter(10000, 5, time.Minute)     // 10k IPs max, 5 login attempts/min
 
 func NewBoundedRateLimiter(maxSize, limit int, window time.Duration) *BoundedRateLimiter {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -154,175 +153,102 @@ func (rl *BoundedRateLimiter) evictOldest() {
 	}
 }
 
-// Trusted proxy CIDRs - only trust X-Forwarded-For from these
-var trustedProxies = []string{
-	"10.0.0.0/8",
-	"172.16.0.0/12",
-	"192.168.0.0/16",
-	"127.0.0.0/8",
-}
+// allow counts one request for key and reports whether it is within the limit
+func (rl *BoundedRateLimiter) allow(key string) bool {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
 
-func isPrivateIP(ipStr string) bool {
-	ip := net.ParseIP(ipStr)
-	if ip == nil {
+	v, exists := rl.visitors[key]
+	if !exists {
+		if len(rl.visitors) >= rl.maxSize {
+			rl.evictOldest()
+		}
+		rl.visitors[key] = &boundedVisitor{time.Now(), 1}
+		rl.order = append(rl.order, key)
+		return true
+	}
+	if time.Since(v.lastSeen) > rl.window {
+		v.lastSeen = time.Now()
+		v.count = 1
+		return true
+	}
+	if v.count >= rl.limit {
 		return false
 	}
-	for _, cidr := range trustedProxies {
-		_, network, _ := net.ParseCIDR(cidr)
-		if network != nil && network.Contains(ip) {
+	v.count++
+	return true
+}
+
+func remoteIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
+func isLoopbackPeer(r *http.Request) bool {
+	ip := net.ParseIP(remoteIP(r))
+	return ip != nil && ip.IsLoopback()
+}
+
+func isProxied(r *http.Request) bool {
+	for _, name := range []string{"X-Real-IP", "X-Forwarded-For", "X-Forwarded-Proto", "Forwarded"} {
+		if r.Header.Get(name) != "" {
 			return true
 		}
 	}
 	return false
 }
 
-// GetClientIP extracts real client IP, only trusting X-Forwarded-For from known proxies
-// Exported for use by handlers and other packages
+// GetClientIP returns the address of the client. nginx on this host sets X-Real-IP
+// itself; X-Forwarded-For can be written by the client and is never used.
 func GetClientIP(r *http.Request) string {
-	remoteIP := r.RemoteAddr
-	for i := len(remoteIP) - 1; i >= 0; i-- {
-		if remoteIP[i] == ':' {
-			remoteIP = remoteIP[:i]
-			break
+	if isLoopbackPeer(r) {
+		if ip := net.ParseIP(r.Header.Get("X-Real-IP")); ip != nil {
+			return ip.String()
 		}
 	}
-
-	// Only trust X-Forwarded-For if request is from known proxy
-	if !isPrivateIP(remoteIP) {
-		return remoteIP // Request from internet - don't trust headers
-	}
-
-	// Request from trusted proxy - parse X-Forwarded-For
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		// Split and get rightmost non-private IP (client before our proxies)
-		ips := strings.Split(xff, ",")
-		for i := len(ips) - 1; i >= 0; i-- {
-			ip := strings.TrimSpace(ips[i])
-			if !isPrivateIP(ip) {
-				return ip
-			}
-		}
-	}
-
-	// Check X-Real-IP as fallback
-	if xri := r.Header.Get("X-Real-IP"); xri != "" && !isPrivateIP(xri) {
-		return xri
-	}
-
-	return remoteIP
+	return remoteIP(r)
 }
 
-// StopGlobalLimiter stops the global rate limiter cleanup goroutine
+// ClientKey is the address to count requests for. One IPv6 client usually owns a whole /64.
+func ClientKey(r *http.Request) string {
+	client := GetClientIP(r)
+	if ip := net.ParseIP(client); ip != nil && ip.To4() == nil {
+		return ip.Mask(net.CIDRMask(64, 128)).String()
+	}
+	return client
+}
+
+// IsHTTPS reports whether the browser is using https, directly or through nginx on this host
+func IsHTTPS(r *http.Request) bool {
+	return r.TLS != nil || (isLoopbackPeer(r) && r.Header.Get("X-Forwarded-Proto") == "https")
+}
+
+// StopGlobalLimiter stops the rate limiter cleanup goroutines
 func StopGlobalLimiter() {
 	globalLimiter.Stop()
+	loginLimiter.Stop()
 }
 
 // RateLimitMiddleware applies rate limiting to http.Handler
 func RateLimitMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ip := GetClientIP(r)
-
-		globalLimiter.mu.Lock()
-
-		v, exists := globalLimiter.visitors[ip]
-		if !exists {
-			if len(globalLimiter.visitors) >= globalLimiter.maxSize {
-				globalLimiter.evictOldest()
-			}
-			globalLimiter.visitors[ip] = &boundedVisitor{time.Now(), 1}
-			globalLimiter.order = append(globalLimiter.order, ip)
-			globalLimiter.mu.Unlock()
-			next.ServeHTTP(w, r)
-			return
-		}
-
-		if time.Since(v.lastSeen) > globalLimiter.window {
-			v.lastSeen = time.Now()
-			v.count = 1
-		} else {
-			if v.count >= globalLimiter.limit {
-				globalLimiter.mu.Unlock()
-				w.Header().Set("Retry-After", "60")
-				http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
-				return
-			}
-			v.count++
-		}
-		globalLimiter.mu.Unlock()
-
-		next.ServeHTTP(w, r)
-	})
+	return limitWith(globalLimiter, "Too many requests. Try again in a minute.", next)
 }
 
 // LoginRateLimitMiddleware applies tighter rate limiting to login attempts
 func LoginRateLimitMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ip := GetClientIP(r)
-
-		loginLimiter.mu.Lock()
-		v, exists := loginLimiter.visitors[ip]
-		if !exists {
-			if len(loginLimiter.visitors) >= loginLimiter.maxSize {
-				loginLimiter.evictOldest()
-			}
-			loginLimiter.visitors[ip] = &boundedVisitor{time.Now(), 1}
-			loginLimiter.order = append(loginLimiter.order, ip)
-			loginLimiter.mu.Unlock()
-			next.ServeHTTP(w, r)
-			return
-		}
-
-		if time.Since(v.lastSeen) > loginLimiter.window {
-			v.lastSeen = time.Now()
-			v.count = 1
-		} else {
-			if v.count >= loginLimiter.limit {
-				loginLimiter.mu.Unlock()
-				w.Header().Set("Retry-After", "300") // Longer lockout for login attempts
-				http.Error(w, "Too many login attempts from this network. Try again in 5 minutes.", http.StatusTooManyRequests)
-				return
-			}
-			v.count++
-		}
-		loginLimiter.mu.Unlock()
-
-		next.ServeHTTP(w, r)
-	})
+	return limitWith(loginLimiter, "Too many login attempts. Try again in a minute.", next)
 }
 
-// RateLimit middleware for http.HandlerFunc (backwards compat)
-func RateLimit(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		ip := GetClientIP(r)
-
-		globalLimiter.mu.Lock()
-
-		v, exists := globalLimiter.visitors[ip]
-		if !exists {
-			if len(globalLimiter.visitors) >= globalLimiter.maxSize {
-				globalLimiter.evictOldest()
-			}
-			globalLimiter.visitors[ip] = &boundedVisitor{time.Now(), 1}
-			globalLimiter.order = append(globalLimiter.order, ip)
-			globalLimiter.mu.Unlock()
-			next(w, r)
+func limitWith(rl *BoundedRateLimiter, message string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !rl.allow(ClientKey(r)) {
+			w.Header().Set("Retry-After", "60")
+			http.Error(w, message, http.StatusTooManyRequests)
 			return
 		}
-
-		if time.Since(v.lastSeen) > globalLimiter.window {
-			v.lastSeen = time.Now()
-			v.count = 1
-		} else {
-			if v.count >= globalLimiter.limit {
-				globalLimiter.mu.Unlock()
-				w.Header().Set("Retry-After", "60")
-				http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
-				return
-			}
-			v.count++
-		}
-			globalLimiter.mu.Unlock()
-
-		next(w, r)
-	}
+		next.ServeHTTP(w, r)
+	})
 }

@@ -4,115 +4,142 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"database/sql"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
+
+	"github.com/SamNet-dev/wg-orchestrator/services/api/internal/config"
+	"github.com/SamNet-dev/wg-orchestrator/services/api/internal/middleware"
 )
 
-// BackupConfig represents S3/Backblaze configuration
-type BackupConfig struct {
-	Provider        string `json:"provider"` // s3, backblaze, local
-	Endpoint        string `json:"endpoint"`
-	Bucket          string `json:"bucket"`
-	AccessKeyID     string `json:"access_key_id"`
-	SecretAccessKey string `json:"secret_access_key"`
-	Region          string `json:"region"`
-}
+// backupVersion goes into the archive's VERSION file. Keep equal to SAMNET_VERSION in samnet.sh.
+const backupVersion = "1.1.0"
 
-// GetBackupConfig returns current backup settings
-func GetBackupConfig(db *sql.DB) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		var cfg BackupConfig
-		db.QueryRow("SELECT value FROM system_config WHERE key='backup_provider'").Scan(&cfg.Provider)
-		db.QueryRow("SELECT value FROM system_config WHERE key='backup_endpoint'").Scan(&cfg.Endpoint)
-		db.QueryRow("SELECT value FROM system_config WHERE key='backup_bucket'").Scan(&cfg.Bucket)
-		db.QueryRow("SELECT value FROM system_config WHERE key='backup_region'").Scan(&cfg.Region)
-		// Don't return secrets
-		json.NewEncoder(w).Encode(cfg)
-	}
-}
+const (
+	stateLockFile = "/etc/wireguard/.samnet.lock"
+	firewallRules = "/etc/samnet-ports.nft"
+)
 
-// UpdateBackupConfig saves backup configuration
-func UpdateBackupConfig(db *sql.DB) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		var cfg BackupConfig
-		if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
-			http.Error(w, "Bad Request", http.StatusBadRequest)
-			return
-		}
-
-		db.Exec("INSERT OR REPLACE INTO system_config (key, value) VALUES ('backup_provider', ?)", cfg.Provider)
-		db.Exec("INSERT OR REPLACE INTO system_config (key, value) VALUES ('backup_endpoint', ?)", cfg.Endpoint)
-		db.Exec("INSERT OR REPLACE INTO system_config (key, value) VALUES ('backup_bucket', ?)", cfg.Bucket)
-		db.Exec("INSERT OR REPLACE INTO system_config (key, value) VALUES ('backup_region', ?)", cfg.Region)
-		
-		if cfg.AccessKeyID != "" {
-			db.Exec("INSERT OR REPLACE INTO system_config (key, value) VALUES ('backup_access_key', ?)", cfg.AccessKeyID)
-		}
-		if cfg.SecretAccessKey != "" {
-			db.Exec("INSERT OR REPLACE INTO system_config (key, value) VALUES ('backup_secret_key', ?)", cfg.SecretAccessKey)
-		}
-
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{"status": "configured"}`))
-	}
-}
-
-// CreateBackup creates a backup archive and optionally uploads to configured provider
+// CreateBackup sends a complete backup. The layout is the same as in samnet.sh:
+// wireguard/, data/, clients/, firewall/, VERSION.
 func CreateBackup(db *sql.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		timestamp := time.Now().Format("20060102-150405")
-		backupPath := fmt.Sprintf("/tmp/samnet-backup-%s.tar.gz", timestamp)
-
-		file, err := os.Create(backupPath)
+		// Private (0700), and removed again: the archive holds every key
+		dir, err := os.MkdirTemp("", "samnet-backup-")
 		if err != nil {
-			http.Error(w, "Failed to create backup file", http.StatusInternalServerError)
+			backupFailed(w, err)
+			return
+		}
+		defer os.RemoveAll(dir)
+
+		archive := filepath.Join(dir, "backup.tar.gz")
+		if err := writeBackup(db, dir, archive); err != nil {
+			backupFailed(w, err)
+			return
+		}
+		file, err := os.Open(archive)
+		if err != nil {
+			backupFailed(w, err)
 			return
 		}
 		defer file.Close()
 
-		gzWriter := gzip.NewWriter(file)
-		defer gzWriter.Close()
+		audit(db, r, middleware.GetUserID(r), "BACKUP_DOWNLOAD", "system", "Full backup downloaded")
 
-		tarWriter := tar.NewWriter(gzWriter)
-		defer tarWriter.Close()
+		// The server's normal write timeout is too short for a slow line
+		http.NewResponseController(w).SetWriteDeadline(time.Now().Add(10 * time.Minute))
+		name := fmt.Sprintf("samnet-backup-%s.tar.gz", time.Now().Format("20060102-150405"))
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", name))
+		w.Header().Set("Content-Type", "application/gzip")
+		w.Header().Set("Cache-Control", "no-store")
+		http.ServeContent(w, r, name, time.Time{}, file)
+	}
+}
 
+func backupFailed(w http.ResponseWriter, err error) {
+	apiErrors.Add(1)
+	slog.Error("Backup failed", "error", err)
+	http.Error(w, "Backup failed: "+err.Error(), http.StatusInternalServerError)
+}
 
-
-		addFileToTar(tarWriter, "/var/lib/samnet-wg/samnet.db", "samnet.db")
-		addFileToTar(tarWriter, "/var/lib/samnet-wg/master.key", "master.key")
-		
-		addFileToTar(tarWriter, "/etc/wireguard/wg0.conf", "wg0.conf")
-		addFileToTar(tarWriter, "/etc/wireguard/privatekey", "privatekey")
-		addFileToTar(tarWriter, "/etc/wireguard/publickey", "publickey")
-
-		tarWriter.Close()
-		gzWriter.Close()
-		file.Close()
-
-		var provider string
-		db.QueryRow("SELECT value FROM system_config WHERE key='backup_provider'").Scan(&provider)
-
-		if provider == "s3" || provider == "backblaze" {
-			db.Exec("INSERT INTO audit_logs (action, details) VALUES ('BACKUP_CREATE', ?)", backupPath)
-		}
-
-		// Return the backup file or success
-		if r.URL.Query().Get("download") == "true" {
-			w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=samnet-backup-%s.tar.gz", timestamp))
-			w.Header().Set("Content-Type", "application/gzip")
-			http.ServeFile(w, r, backupPath)
-		} else {
-			json.NewEncoder(w).Encode(map[string]string{
-				"status": "created",
-				"path":   backupPath,
-			})
+func writeBackup(db *sql.DB, dir, archive string) error {
+	// Keep the CLI from changing peers between the database copy and the file copies
+	if lock, err := os.OpenFile(stateLockFile, os.O_CREATE|os.O_RDWR, 0600); err == nil {
+		defer lock.Close()
+		if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_SH); err != nil {
+			return fmt.Errorf("state lock: %w", err)
 		}
 	}
+
+	// Let SQLite make the copy. Opening the live file ourselves would miss the data in
+	// the WAL, and closing it would drop SQLite's locks and corrupt the database.
+	dbCopy := filepath.Join(dir, "samnet.db")
+	if _, err := db.Exec("VACUUM INTO ?", dbCopy); err != nil {
+		return fmt.Errorf("database copy: %w", err)
+	}
+
+	out, err := os.OpenFile(archive, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+	gz := gzip.NewWriter(out)
+	tw := tar.NewWriter(gz)
+
+	cfg := config.Get()
+	wgDir := filepath.Dir(cfg.WGConfigPath)
+	for _, f := range []struct {
+		src, name string
+		optional  bool
+	}{
+		{dbCopy, "data/samnet.db", false},
+		{cfg.MasterKeyPath, "data/master.key", false},
+		{cfg.WGConfigPath, "wireguard/wg0.conf", false},
+		{filepath.Join(wgDir, "privatekey"), "wireguard/privatekey", false},
+		{filepath.Join(wgDir, "publickey"), "wireguard/publickey", true}, // follows from the private key
+		{firewallRules, "firewall/samnet-ports.nft", true},               // not mounted in the container
+	} {
+		err := addFileToTar(tw, f.src, f.name)
+		if err != nil && !(f.optional && errors.Is(err, fs.ErrNotExist)) {
+			return err
+		}
+	}
+
+	clients, err := os.ReadDir(cfg.ClientsDir)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	for _, c := range clients {
+		if !c.Type().IsRegular() {
+			continue
+		}
+		if err := addFileToTar(tw, filepath.Join(cfg.ClientsDir, c.Name()), "clients/"+c.Name()); err != nil {
+			return err
+		}
+	}
+
+	version := []byte(backupVersion + "\n")
+	if err := tw.WriteHeader(&tar.Header{Name: "VERSION", Mode: 0600, Size: int64(len(version)), ModTime: time.Now()}); err != nil {
+		return err
+	}
+	if _, err := tw.Write(version); err != nil {
+		return err
+	}
+
+	if err := tw.Close(); err != nil {
+		return err
+	}
+	if err := gz.Close(); err != nil {
+		return err
+	}
+	return out.Close()
 }
 
 func addFileToTar(tw *tar.Writer, srcPath, destName string) error {
@@ -126,38 +153,14 @@ func addFileToTar(tw *tar.Writer, srcPath, destName string) error {
 	if err != nil {
 		return err
 	}
-
 	header, err := tar.FileInfoHeader(info, "")
 	if err != nil {
 		return err
 	}
 	header.Name = destName
-
 	if err := tw.WriteHeader(header); err != nil {
 		return err
 	}
-
 	_, err = io.Copy(tw, file)
 	return err
-}
-
-// ListBackups returns available backups
-func ListBackups(db *sql.DB) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-
-		var backups []map[string]string
-
-		files, _ := filepath.Glob("/tmp/samnet-backup-*.tar.gz")
-		for _, f := range files {
-			info, _ := os.Stat(f)
-			backups = append(backups, map[string]string{
-				"path":       f,
-				"name":       filepath.Base(f),
-				"size":       fmt.Sprintf("%d", info.Size()),
-				"created_at": info.ModTime().Format(time.RFC3339),
-			})
-		}
-
-		json.NewEncoder(w).Encode(backups)
-	}
 }

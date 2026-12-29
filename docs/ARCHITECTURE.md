@@ -1,43 +1,58 @@
 # SamNet-WG Architecture
 
-## Hybrid Design: Dual Control Plane
-SamNet-WG employs a unique "Dual Control Plane" architecture that decouples the high-performance network layer from the management layer, bridged by a robust synchronization engine.
+Two programs manage the same WireGuard server: `samnet.sh` (terminal menu and command line) and the API (used by the Web UI). Neither needs the other to change a peer. They share their data and one lock.
 
 ## Components
 
-### 1. Network Control Plane (Host)
-- **Components**: `wg-quick`, `nftables`, `samnet-cli`, `sqlite3`.
-- **Role**: The "Actuator". Applies changes to the kernel.
-- **Trigger**: Bi-directional file watches.
+### On the host
+- **`/opt/samnet/samnet.sh`**: menu, command line, installer. `/usr/local/bin/samnet` links to it.
+- **`wg-quick@wg0`**: brings up WireGuard at boot from `/etc/wireguard/wg0.conf`.
+- **`/etc/samnet/firewall.sh up|down`**: loads the NAT, forward and port rules. `wg-quick` and `samnet-firewall.service` call it.
+- **`samnet-wg-sync.service`**: loads `wg0.conf` into WireGuard again when the API asks for it.
+- **`/etc/cron.d/samnet-wg`**: every 5 minutes, deletes expired peers and applies data limits, and once a night writes the daily backup if you turned it on. This also works without the API.
 
-### 2. Management Plane (Docker - Always Running)
-- **API Service** (Headless Backend):
-    - **Lang**: Golang 1.21+.
-    - **Role**: Auth, Validation, Data Limits, Auto-Expiry, Observability.
-    - **Access**: Mounts `/var/lib/samnet-wg` to read/write DB directly.
-    - **Security**: Runs as unprivileged user (uid:1000).
-    - **Note**: Runs in **both** CLI-only and Web UI modes.
-- **UI Service** (Optional):
-    - **Lang**: React (Vite).
-    - **Role**: SPA Frontend. Served via Nginx.
-    - **Note**: Only deployed when Web UI mode is enabled.
+### In Docker
+- **API** (`samnet-wg-api`, Go): login, peers, limits, expiry, statistics, dynamic DNS, backup download. It is installed with and without the Web UI.
+    - Listens on `127.0.0.1:8766`.
+    - Uses the host network and `NET_ADMIN`, and runs as root, because it changes `wg0`.
+    - Mounts only `/var/lib/samnet-wg`, `/etc/wireguard` and `/opt/samnet/clients`.
+- **Web UI** (`samnet-wg-ui`, optional): React app served by nginx on port 80, or 80 and 443 with HTTPS. nginx passes `/api/` and `/health/` to the API.
 
-### 3. Synchronization Engine (The "Brain")
-The heart of SamNet-WG is the sync engine that ensures the CLI and Web UI are always consistent.
+## Shared state
 
-**Write Path (from Web UI):**
-1.  **User** (UI) -> **POST /api/peers**.
-2.  **API**: Validates -> Writes to `samnet.db` -> Touches `reconcile.trigger`.
-3.  **Host Watchdog**: Detects trigger -> Runs `samnet reconcile`.
-4.  **Reconciler**: Updates `wg0.conf` -> Reloads WireGuard -> Updates Firewall.
+| What | Where |
+|------|-------|
+| Peers, settings, users, usage, audit log | `/var/lib/samnet-wg/samnet.db` (SQLite) |
+| Peers that may connect | `/etc/wireguard/wg0.conf` |
+| Client configs | `/opt/samnet/clients/<name>.conf` |
+| Lock | `/etc/wireguard/.samnet.lock` |
 
-**Write Path (from CLI):**
-1.  **User** (CLI) -> `samnet peer add`.
-2.  **CLI**: Creates `clients/peer.conf` -> Updates `samnet.db` -> Reloads WireGuard.
-3.  **Consistency**: CLI commands call the same internal libraries as the API logic where possible.
+Rules that both programs follow:
+- Every change to peers holds the lock from reading to saving.
+- `wg0.conf` is changed by public key, one peer block at a time. Peers that you added by hand stay as they are. The new file replaces the old one in one step.
+- A peer is in `wg0.conf` and on the live interface only while it is enabled.
 
-### 4. Security Model
-- **Isolation**: API/UI cannot directly run shell commands on the host. They can only modify the DB.
-- **Validation**: Host script re-validates DB state before applying ("Trust but Verify").
-- **Blast Radius**: API enforces strict limits (e.g., max 50 peers) to prevent resource exhaustion.
-- **Audit**: All actions are logged to an append-only SQLite table.
+## What happens when you add a peer
+1.  Take the lock and choose a free address in the VPN subnet.
+2.  Create the keys. Write the database, the client config and `wg0.conf`.
+3.  Load the change into WireGuard. Connected peers stay connected.
+
+If the API cannot change the live interface, it writes `/etc/wireguard/.reload_trigger`, and `samnet-wg-sync.service` loads `wg0.conf`.
+
+`samnet reconcile` compares database, client files and `wg0.conf`, and repairs differences.
+
+## Usage and limits
+- Usage is the traffic of a peer since it was created or since its usage was reset. It survives reboots.
+- A monthly limit starts again from 0 on the 1st of each month (UTC). The finished month goes to the usage history.
+- A peer over its limit is taken off WireGuard. Raising or removing the limit, or resetting the usage, lets it connect again. A peer that you disabled yourself stays disabled.
+- Expired peers are deleted. Their usage stays in the history for 90 days.
+
+## Split tunnel
+`client_routes` in the database says what a client sends through the VPN. Empty means everything. Otherwise it is a list of networks; the word `vpn` stands for the VPN subnet and follows it when it changes. It only fills `AllowedIPs` in the client config, so the device needs the new config after a change. It is not an access rule: the server does not stop a client that changes its own config.
+
+## Security
+- Only the Web UI is reachable from other computers. The API is not.
+- `/health/live` and `/health/ready` are public. `/metrics` and `/health/sync` need an admin login or a local caller.
+- The API can change WireGuard, its database and the client configs. It gets no other folders of the host, but it is a root process with `NET_ADMIN`: protect the Web UI login accordingly.
+- Private keys in the database are encrypted with `/var/lib/samnet-wg/master.key`.
+- Logins and changes to peers are written to the audit log (`samnet` → Security & Access → Audit Log).

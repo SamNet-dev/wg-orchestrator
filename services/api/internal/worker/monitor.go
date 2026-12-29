@@ -3,48 +3,43 @@ package worker
 import (
 	"database/sql"
 	"log/slog"
-	"os/exec"
-	"strconv"
-	"strings"
 	"time"
+
+	"github.com/SamNet-dev/wg-orchestrator/services/api/internal/wgconf"
 )
 
-func MonitorWorker(db *sql.DB) {
-	ticker := time.NewTicker(30 * time.Second)
-	for range ticker.C {
-		updatePeerStats(db)
+// every runs a job now and then at each interval, and logs its errors.
+func every(d time.Duration, job string, f func() error) {
+	for ; ; time.Sleep(d) {
+		if err := f(); err != nil {
+			slog.Error("Background job failed", "job", job, "error", err)
+		}
 	}
 }
 
-func updatePeerStats(db *sql.DB) {
-	// wg show all dump format:
-	// interface public_key preshared_key endpoint allowed_ips latest_handshake rx_bytes tx_bytes persistent_keepalive
-	out, err := exec.Command("wg", "show", "all", "dump").CombinedOutput()
-	if err != nil {
-		slog.Error("WireGuard command failed", "error", err, "output", string(out))
-		return
-	}
+// MonitorWorker keeps the DB, wg0.conf, wg0 and the client files in step.
+func MonitorWorker(db *sql.DB) {
+	every(time.Minute, "sync", func() error { return wgconf.Sync(db) })
+}
 
-	lines := strings.Split(string(out), "\n")
-	for _, line := range lines {
-		parts := strings.Fields(line)
-		if len(parts) < 8 {
-			continue
+// LimitWorker counts usage and cuts off peers that used up their data limit.
+func LimitWorker(db *sql.DB) {
+	every(10*time.Second, "limits", func() error {
+		cut, err := wgconf.EnforceLimits(db)
+		if len(cut) > 0 {
+			slog.Info("Data limit reached, peers disabled", "peers", cut)
 		}
+		return err
+	})
+}
 
-		pubKey := parts[1]
-		handshake, _ := strconv.ParseInt(parts[5], 10, 64)
-		rx, _ := strconv.ParseInt(parts[6], 10, 64)
-		tx, _ := strconv.ParseInt(parts[7], 10, 64)
-
-		if handshake == 0 {
-			continue
+// ExpiryWorker deletes temporary peers when their time is up.
+func ExpiryWorker(db *sql.DB) {
+	every(time.Minute, "expiry", func() error {
+		gone, err := wgconf.DeleteExpired(db)
+		if len(gone) > 0 {
+			slog.Info("Expired peers deleted", "peers", gone)
 		}
-
-		t := time.Unix(handshake, 0)
-		_, err = db.Exec("UPDATE peers SET last_handshake = ?, rx_bytes = ?, tx_bytes = ? WHERE public_key = ?", t, rx, tx, pubKey)
-		if err != nil {
-			slog.Error("Failed to update peer stats", "error", err, "peer", pubKey)
-		}
-	}
+		return err
+	})
 }

@@ -1,7 +1,6 @@
 #!/bin/bash
 # ══════════════════════════════════════════════════════════════════════════════
 # SamNet-WG Unified Manager, Installer & CLI/TUI
-# Version: 1.0.3
 # License: MIT
 #
 # This is the SINGLE unified script that handles:
@@ -14,79 +13,47 @@
 
 # Enabled UTF-8 for TUI
 export LC_ALL=C.UTF-8
-# set -euo pipefail
 
 # ══════════════════════════════════════════════════════════════════════════════
 # 1. GLOBAL CONFIGURATION
 # ══════════════════════════════════════════════════════════════════════════════
 
-readonly SAMNET_VERSION="1.0.4"
+readonly SAMNET_VERSION="1.1.0"
 readonly APP_NAME="SamNet-WG"
 
 # ══════════════════════════════════════════════════════════════════════════════
 # 1.5 INTEGRITY & SELF-HEALING
 # ══════════════════════════════════════════════════════════════════════════════
-# Only run file-based checks if we're executing from a file (not piped via curl)
+# Only when executing from a file (not piped via curl)
 if [[ -f "$0" ]]; then
-    # 1. Fix line endings if saved on Windows (CRLF -> LF)
-    if grep -q $'\r' "$0" 2>/dev/null; then
-        sed -i 's/\r$//' "$0"
-        exec "$0" "$@"
+    if ! syntax_error=$(bash -n "$0" 2>&1); then
+        echo "ERROR: $0 is damaged (syntax error). Nothing was changed."
+        echo "$syntax_error"
+        echo "Reinstall it with the command from https://github.com/SamNet-dev/wg-orchestrator"
+        exit 1
     fi
-
-    # 2. Verify script syntax before doing any work
-    check_integrity() {
-        if ! bash -n "$0" 2>/tmp/samnet-syntax.tmp; then
-            echo -e "\033[1;31m"
-            echo "╔══════════════════════════════════════════════════════════════════════╗"
-            echo "║   CRITICAL ERROR: SCRIPT SYNTAX CORRUPTED                            ║"
-            echo "╚══════════════════════════════════════════════════════════════════════╝"
-            echo -e "\033[0m"
-            echo "A local modification to samnet.sh has introduced a syntax error."
-            echo "Script execution aborted to prevent system state corruption."
-            echo ""
-            echo "Error Details:"
-            cat /tmp/samnet-syntax.tmp
-            echo ""
-            rm -f /tmp/samnet-syntax.tmp
-            exit 1
-        fi
-        rm -f /tmp/samnet-syntax.tmp
-    }
-    check_integrity
 fi
 
+readonly AUTHOR="SamNet Technologies"
+readonly WEBSITE="samnet.dev"
 readonly TAGLINE="WireGuard Orchestrator & Management Platform"
-
-# Trap terminal Resize
-trap 'needs_refresh=true' SIGWINCH
 
 # Paths (samnet-wg specific to avoid conflicts with other samnet products)
 readonly DB_PATH="/var/lib/samnet-wg/samnet.db"
 readonly WG_CONF="/etc/wireguard/wg0.conf"
-readonly TRIGGER_FILE="/var/lib/samnet-wg/reconcile.trigger"
 readonly INSTALL_DIR="/opt/samnet"
 readonly CRED_FILE="/root/.samnet-wg_initial_credentials"
 
-# Update System
-readonly REPO_URL="https://github.com/SamNet-dev/wg-orchestrator.git"
-readonly UPDATE_BRANCH="${SAMNET_BRANCH:-main}"
-# Note: REMOTE_VERSION_URL must be set after UPDATE_BRANCH is defined
-REMOTE_VERSION_URL="https://raw.githubusercontent.com/SamNet-dev/wg-orchestrator/${UPDATE_BRANCH}/samnet.sh"
+readonly REPO_RAW_URL="https://raw.githubusercontent.com/SamNet-dev/wg-orchestrator"
 
 # State
 NOCOLOR=false
 INTERACTIVE=false
-ZERO_TOUCH=false
 TERM_COLS=80
 TERM_ROWS=24
 
-# Self-Location
-if [[ -f "$INSTALL_DIR/samnet" && "$(realpath "$0" 2>/dev/null)" == "$INSTALL_DIR/samnet" ]]; then
-    DIR="$INSTALL_DIR"
-else
-    DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
-fi
+# Folder of the real script file, also when started through /usr/local/bin/samnet
+DIR=$(dirname "$(realpath "${BASH_SOURCE[0]:-$0}" 2>/dev/null || echo "$PWD/samnet.sh")")
 
 # ══════════════════════════════════════════════════════════════════════════════
 # 2. SAMNET TERMINAL UI FRAMEWORK
@@ -110,7 +77,7 @@ init_colors() {
         # No-color mode: all color codes empty
         T_RESET="" T_BOLD="" T_DIM="" T_ITALIC="" T_UNDERLINE="" T_BLINK="" T_REVERSE=""
         T_BLACK="" T_RED="" T_GREEN="" T_YELLOW="" T_BLUE="" T_MAGENTA="" T_CYAN="" T_WHITE=""
-        T_ORANGE="" T_GRAY="" T_BG="" T_FG=""
+        T_ORANGE="" T_GRAY="" T_MUTED="" T_BG_SELECT="" T_BG="" T_FG=""
         # Legacy compatibility
         C_RESET="" C_BOLD="" C_DIM="" C_RED="" C_GREEN="" C_YELLOW="" C_BLUE="" C_CYAN="" C_MAGENTA="" C_WHITE="" C_ORANGE=""
     else
@@ -134,6 +101,7 @@ init_colors() {
         T_WHITE=$'\033[38;5;255m'
         T_ORANGE=$'\033[38;5;208m'
         T_GRAY=$'\033[38;5;240m'
+        T_MUTED=$'\033[38;5;248m'
         
         # Background accents
         T_BG_HIGHLIGHT=$'\033[48;5;236m'
@@ -146,59 +114,7 @@ init_colors() {
         C_BLUE="$T_BLUE" C_CYAN="$T_CYAN" C_MAGENTA="$T_MAGENTA"
         C_WHITE="$T_WHITE" C_ORANGE="$T_ORANGE"
     fi
-    
-    # Semantic colors - RETRO GREEN THEME
-    CLR_PRIMARY="$T_GREEN"
-    CLR_ACCENT="$T_CYAN"
-    CLR_SUCCESS="$T_GREEN"
-    CLR_WARNING="$T_YELLOW"
-    CLR_DANGER="$T_RED"
-    CLR_MUTED="$T_GRAY"
-    CLR_TEXT="$T_WHITE"
-    
-    # Status indicators (consistent symbols)
-    ICON_OK="${T_GREEN}●${T_RESET}"
-    ICON_WARN="${T_YELLOW}●${T_RESET}"
-    ICON_FAIL="${T_RED}●${T_RESET}"
-    ICON_INFO="${T_CYAN}◆${T_RESET}"
-    ICON_ARROW="${T_GREEN}▸${T_RESET}"
-    ICON_CHECK="${T_GREEN}✓${T_RESET}"
-    ICON_CROSS="${T_RED}✗${T_RESET}"
-    ICON_DOT="${T_GRAY}·${T_RESET}"
-    
-    # Legacy icons
-    SUCCESS_ICON="$ICON_CHECK"
-    ERROR_ICON="$ICON_CROSS"
-    WARN_ICON="${T_YELLOW}⚠${T_RESET}"
-    INFO_ICON="${T_CYAN}ℹ${T_RESET}"
-}
 
-# Helper: Normalize CIDR (e.g. 10.100.0.1/19 -> 10.100.0.0/19)
-normalize_cidr() {
-    local raw=$1
-    [[ -z "$raw" ]] && echo "Not configured" && return
-    
-    local ip=$(echo "$raw" | cut -d/ -f1)
-    local mask=$(echo "$raw" | cut -d/ -f2)
-    # If no mask, assume /32
-    if [[ "$ip" == "$mask" ]] || [[ -z "$mask" ]]; then mask=32; fi
-
-    # Very simple normalization for common privates
-    if [[ "$ip" =~ ^10\.|^172\.|^192\. ]]; then
-         local base=$(echo "$ip" | cut -d. -f1-3)
-         echo "${base}.0/${mask}"
-    else
-         echo "$raw"
-    fi
-}
-
-# Helper: UI Checkbox
-ui_checkbox() {
-    if [[ "$1" == "true" ]]; then
-        printf "${T_GREEN} [x] ${T_RESET}"
-    else
-        printf "${T_DIM} [ ] ${T_RESET}"
-    fi
 }
 
 
@@ -206,58 +122,62 @@ ui_checkbox() {
 
 
 get_term_size() {
-    if command -v tput &>/dev/null && [[ -t 1 ]]; then
-        TERM_COLS=$(tput cols 2>/dev/null) || TERM_COLS=80
-        TERM_ROWS=$(tput lines 2>/dev/null) || TERM_ROWS=24
-    else
-        TERM_COLS=80
-        TERM_ROWS=24
-    fi
+    # Also right inside $( ), where standard output is not the terminal.
+    read -r TERM_ROWS TERM_COLS 2>/dev/null < <(stty size 2>/dev/null </dev/tty || echo "24 80")
+    [[ "$TERM_COLS" =~ ^[1-9][0-9]*$ && "$TERM_ROWS" =~ ^[1-9][0-9]*$ ]] || { TERM_COLS=80; TERM_ROWS=24; }
     # Minimum dimensions
     [[ $TERM_COLS -lt 60 ]] && TERM_COLS=60
-    [[ $TERM_ROWS -lt 20 ]] && TERM_ROWS=20
+    [[ $TERM_ROWS -lt 14 ]] && TERM_ROWS=14
+    return 0
 }
 
-ui_clear() { printf '\033[2J\033[H'; }
+ui_clear() { [[ -n "${UI_FRAME:-}" ]] || printf '\033[2J\033[H'; }
 ui_hide_cursor() { printf '\033[?25l'; }
 ui_show_cursor() { printf '\033[?25h'; }
-ui_save_cursor() { printf '\033[s'; }
-ui_restore_cursor() { printf '\033[u'; }
-ui_move_to() { printf '\033[%d;%dH' "$1" "$2"; }
-ui_clear_line() { printf '\033[2K'; }
-ui_clear_to_end() { printf '\033[J'; }
-
 # Alternate screen buffer - creates a separate "app space"
 ui_enter_app() {
+    UI_APP=true
     tput smcup 2>/dev/null || true  # Enter alternate screen
     ui_hide_cursor
     stty -echo 2>/dev/null || true
-    trap 'ui_exit_app' EXIT INT TERM
 }
 
 ui_exit_app() {
-    ui_show_cursor
-    stty echo 2>/dev/null || true
-    tput rmcup 2>/dev/null || true  # Exit alternate screen
-    printf "${T_RESET}"
+    if [[ "$UI_APP" == "true" ]]; then
+        ui_show_cursor
+        tput rmcup 2>/dev/null || true  # Exit alternate screen
+    fi
+    UI_APP=false
+    # Only touch the terminal when something changed it: stty stops a background job.
+    if [[ -n "$UI_STTY" && "$(stty -g 2>/dev/null)" != "$UI_STTY" ]]; then stty "$UI_STTY" 2>/dev/null; fi
+    printf "${T_RESET:-}"
 }
 
-# Ensure terminal state is restored on exit
-ui_cleanup() {
+UI_APP=false
+UI_STTY=""         # terminal settings from before we changed them
+EXIT_CLEANUP=()    # files to delete when the program ends, for whatever reason
+
+# The only EXIT trap. Ctrl-C, SIGTERM and SIGHUP end bash and run it too;
+# trapping those signals would delay them until the next key press.
+on_exit() {
+    [[ "$BASHPID" == "$$" ]] || return
+    # A $(read_key) subshell outlives a killed parent and would eat the next
+    # key typed in the shell. Only our own subshells: apt or docker may finish.
+    local kid kids=""
+    read -r kids 2>/dev/null < "/proc/$$/task/$$/children"
+    for kid in $kids; do
+        [[ "/proc/$kid/exe" -ef "/proc/$$/exe" ]] && kill "$kid" 2>/dev/null
+    done
     ui_exit_app
+    if [[ ${#EXIT_CLEANUP[@]} -gt 0 ]]; then rm -f "${EXIT_CLEANUP[@]}"; fi
 }
 
 # ─── Layout System ────────────────────────────────────────────────────────────
 
-# Content area dimensions (accounting for header/footer)
-LAYOUT_HEADER_HEIGHT=9
-LAYOUT_FOOTER_HEIGHT=3
-LAYOUT_CONTENT_START=$((LAYOUT_HEADER_HEIGHT + 1))
-
 # Repeat a character N times (UTF-8 safe)
 ui_repeat() {
     local char="$1" count="$2"
-    local result=""
+    local result="" i
     for ((i=0; i<count; i++)); do result+="$char"; done
     printf "%s" "$result"
 }
@@ -272,51 +192,21 @@ ui_rule() {
         local label_len=${#label}
         local left_len=$(( (width - label_len - 2) / 2 ))
         local right_len=$(( width - label_len - 2 - left_len ))
-        printf "  ${T_WHITE}%s ${T_CYAN}${T_BOLD}%s${T_RESET}${T_WHITE} %s${T_RESET}\n" \
+        printf "  ${T_GRAY}%s ${T_CYAN}${T_BOLD}%s${T_RESET}${T_GRAY} %s${T_RESET}\n" \
             "$(ui_repeat "$char" $left_len)" "$label" "$(ui_repeat "$char" $right_len)"
     else
-        printf "  ${T_WHITE}%s${T_RESET}\n" "$(ui_repeat "$char" $width)"
+        printf "  ${T_GRAY}%s${T_RESET}\n" "$(ui_repeat "$char" $width)"
     fi
 }
 
 # ─── Header Component ─────────────────────────────────────────────────────────
 
-ui_draw_header() {
-    local title="${1:-}"
-    ui_clear
-    
-    # ASCII Banner - Retro Terminal Style
-    printf "${T_GREEN}${T_BOLD}"
-    cat << 'BANNER'
-    ╔════════════════════════════════════════════════════════════════════╗
-    ║  ███████╗ █████╗ ███╗   ███╗███╗   ██╗███████╗████████╗            ║
-    ║  ██╔════╝██╔══██╗████╗ ████║████╗  ██║██╔════╝╚══██╔══╝            ║
-    ║  ███████╗███████║██╔████╔██║██╔██╗ ██║█████╗     ██║               ║
-    ║  ╚════██║██╔══██║██║╚██╔╝██║██║╚██╗██║██╔══╝     ██║               ║
-    ║  ███████║██║  ██║██║ ╚═╝ ██║██║ ╚████║███████╗   ██║               ║
-    ║  ╚══════╝╚═╝  ╚═╝╚═╝     ╚═╝╚═╝  ╚═══╝╚══════╝   ╚═╝               ║
-    ╚════════════════════════════════════════════════════════════════════╝
-BANNER
-    printf "${T_RESET}"
-    
-    # Branding bar
-    printf "    ${T_DIM}────────────────────────────────────────────────────────────────${T_RESET}\n"
-    printf "    ${T_GREEN}${T_BOLD}By ${AUTHOR}${T_RESET}  ${T_GRAY}│${T_RESET}  ${T_CYAN}${WEBSITE}${T_RESET}  ${T_GRAY}│${T_RESET}  ${T_DIM}v${SAMNET_VERSION} - General Public Release${T_RESET}\n"
-    printf "    ${T_WHITE}${TAGLINE}${T_RESET}\n"
-    printf "    ${T_DIM}────────────────────────────────────────────────────────────────${T_RESET}\n"
-    
-    # Screen title if provided
-    if [[ -n "$title" ]]; then
-        printf "\n    ${T_GREEN}${T_BOLD}▸ %s${T_RESET}\n" "$title"
-    fi
-    printf "\n"
-}
 
 # Minimal header for sub-screens
 ui_draw_header_mini() {
     local title="$1"
     ui_clear
-    printf "    ${T_ORANGE}${T_BOLD}▸ SAMNET${T_RESET} ${T_GRAY}│${T_RESET} ${T_CYAN}%s${T_RESET}\n" "$title"
+    printf "    ${T_GREEN}${T_BOLD}▸ SAMNET-WG${T_RESET} ${T_GRAY}│${T_RESET} ${T_WHITE}${T_BOLD}%s${T_RESET}\n" "$title"
     ui_rule
     printf "\n"
 }
@@ -336,154 +226,106 @@ ui_draw_footer() {
 
 # ─── Box Components ───────────────────────────────────────────────────────────
 
-# Standard content box with title
-# Standard content box with title (ASCII safe)
-ui_box() {
-    local title="$1"
-    shift
-    local width=$((TERM_COLS - 8))
-    local inner_width=$((width - 4))
-    
-    # Top border with title
-    printf "    ${T_CYAN}+-${T_BOLD}${T_WHITE} %s ${T_RESET}${T_CYAN}" "$title"
-    printf -- "%s+${T_RESET}\n" "$(ui_repeat '-' $((width - ${#title} - 5)))"
-    
-    # Content lines
+# ui_box_draw COLOR TITLE LINE...  The right border is set by column, so it also
+# fits when a line is too long or contains wide characters.
+ui_box_draw() {
+    local color="$1" title="$2" width=$((TERM_COLS - 8)) line; shift 2
+    [[ $width -gt 92 ]] && width=92
+    printf "    ${color}┌─ ${T_BOLD}%s${T_RESET}${color} %s┐${T_RESET}\n" "$title" "$(ui_repeat '─' $((width - ${#title} - 5)))"
     for line in "$@"; do
-        printf "    ${T_CYAN}|${T_RESET}  ${T_WHITE}%-${inner_width}s${T_RESET}  ${T_CYAN}|${T_RESET}\n" "$line"
+        printf "    ${color}│${T_RESET}  ${T_WHITE}%s${T_RESET}\033[%dG ${color}│${T_RESET}\n" "${line:0:$((width - 5))}" $((width + 3)) 
     done
-    
-    # Bottom border
-    printf "    ${T_CYAN}+%s+${T_RESET}\n" "$(ui_repeat '-' $((width - 2)))"
+    printf "    ${color}└%s┘${T_RESET}\n" "$(ui_repeat '─' $((width - 2)))"
 }
+ui_box() { ui_box_draw "$T_CYAN" "$@"; }
+ui_box_info() { ui_box_draw "$T_BLUE" "$@"; }
 
-# Info box (blue accent)
-# Info box (blue accent)
-ui_box_info() {
-    local title="$1"
-    shift
-    local width=$((TERM_COLS - 8))
-    local inner_width=$((width - 4))
-    
-    printf "    ${T_BLUE}+-${T_BOLD} %s ${T_RESET}${T_BLUE}" "$title"
-    printf -- "%s+${T_RESET}\n" "$(ui_repeat '-' $((width - ${#title} - 5)))"
-    
-    for line in "$@"; do
-        printf "    ${T_BLUE}|${T_RESET}  ${T_WHITE}%s${T_RESET}%*s${T_BLUE}|${T_RESET}\n" "$line" $((inner_width - ${#line})) ""
-    done
-    
-    printf "    ${T_BLUE}+%s+${T_RESET}\n" "$(ui_repeat '-' $((width - 2)))"
-}
-
-# Warning box (yellow accent)
-# Warning box (yellow accent)
-ui_box_warn() {
-    local title="$1"
-    shift
-    local width=$((TERM_COLS - 8))
-    
-    printf "    ${T_YELLOW}+-${T_BOLD}! %s ${T_RESET}${T_YELLOW}" "$title"
-    printf -- "%s+${T_RESET}\n" "$(ui_repeat '-' $((width - ${#title} - 6)))"
-    
-    for line in "$@"; do
-        printf "    ${T_YELLOW}|${T_RESET}  ${T_YELLOW}%s${T_RESET}\n" "$line"
-    done
-    
-    printf "    ${T_YELLOW}+%s+${T_RESET}\n" "$(ui_repeat '-' $((width - 2)))"
-}
-
-# Danger box (red accent)
-# Danger box (red accent)
-ui_box_danger() {
-    local title="$1"
-    shift
-    local width=$((TERM_COLS - 8))
-    
-    printf "    ${T_RED}+=${T_BOLD}${T_BLINK}!${T_RESET}${T_RED}${T_BOLD} %s ${T_RESET}${T_RED}" "$title"
-    printf -- "%s+${T_RESET}\n" "$(ui_repeat '=' $((width - ${#title} - 6)))"
-    
-    for line in "$@"; do
-        printf "    ${T_RED}|${T_RESET}  ${T_RED}${T_BOLD}%s${T_RESET}\n" "$line"
-    done
-    
-    printf "    ${T_RED}+%s+${T_RESET}\n" "$(ui_repeat '=' $((width - 2)))"
-}
-
-# ─── Status Badges ────────────────────────────────────────────────────────────
-
-ui_status() {
-    local label="$1"
-    local state="$2"
-    local detail="${3:-}"
-    local icon value_color
-    
-    case "$state" in
-        ok|online|active|running|pass)
-            icon="$ICON_OK"
-            value_color="$T_GREEN"
-            ;;
-        warn|warning|degraded|slow)
-            icon="$ICON_WARN"
-            value_color="$T_YELLOW"
-            ;;
-        fail|error|offline|stopped|critical)
-            icon="$ICON_FAIL"
-            value_color="$T_RED"
-            ;;
-        *)
-            icon="$ICON_INFO"
-            value_color="$T_CYAN"
-            ;;
-    esac
-    
-    printf "    %s %-18s ${value_color}%s${T_RESET}" "$icon" "$label" "$state"
-    [[ -n "$detail" ]] && printf "  ${T_DIM}%s${T_RESET}" "$detail"
-    printf "\n"
-}
-
-# Compact status row (for dashboards)
-ui_status_row() {
-    local items=("$@")
-    printf "    "
-    for item in "${items[@]}"; do
-        IFS='=' read -r label state <<< "$item"
-        case "$state" in
-            ok|online|active) printf "${ICON_OK} %-10s " "$label" ;;
-            warn|degraded)    printf "${ICON_WARN} %-10s " "$label" ;;
-            fail|offline)     printf "${ICON_FAIL} %-10s " "$label" ;;
-            *)                printf "${ICON_INFO} %-10s " "$label" ;;
-        esac
-    done
-    printf "\n"
+# ui_bar PERCENT [WIDTH]: a usage bar, green, yellow from 80 and red from 100 percent.
+ui_bar() {
+    local pct="${1:-0}" width="${2:-20}" full color="$T_GREEN"
+    (( pct > 100 )) && pct=100
+    (( pct >= 80 )) && color="$T_YELLOW"; (( pct >= 100 )) && color="$T_RED"
+    full=$(( (pct * width + 50) / 100 )); (( pct > 0 && full == 0 )) && full=1
+    printf "%s%s%s%s%s" "$color" "$(ui_repeat '█' $full)" "$T_GRAY" "$(ui_repeat '░' $((width - full)))" "$T_RESET"
 }
 
 # ─── Menu System ──────────────────────────────────────────────────────────────
 
-# Single menu option
+# One menu line. Inside ui_menu it also carries its key, between \x01 and \x02.
 ui_menu_item() {
-    local key="$1"
-    local label="$2"
-    local desc="${3:-}"
-    local selected="${4:-false}"
-    
-    if [[ "$selected" == "true" ]]; then
-        printf "    ${T_BG_SELECT}${T_CYAN}${T_BOLD}[%s]${T_RESET}${T_BG_SELECT} ${T_WHITE}%-24s${T_RESET}${T_BG_SELECT} ${T_CYAN}%s${T_RESET}\n" "$key" "$label" "$desc"
-    else
-        printf "    ${T_CYAN}${T_BOLD}[%s]${T_RESET} %-24s ${T_WHITE}%s${T_RESET}\n" "$key" "$label" "$desc"
-    fi
+    local key="$1" label="$2" desc="${3:-}"
+    [[ -z "${UI_FRAME:-}" ]] || printf '\001%s\002' "$key"
+    printf "    ${T_CYAN}${T_BOLD}[%s]${T_RESET} ${T_WHITE}%-24s${T_RESET} ${T_MUTED}%s${T_RESET}\n" "$key" "$label" "${desc:0:$((TERM_COLS - 34))}"
 }
 
-# Menu group header
-ui_menu_group() {
-    local title="$1"
-    printf "\n    ${T_ORANGE}${T_BOLD}%s${T_RESET}\n" "$title"
-    printf "    ${T_GRAY}$(ui_repeat '─' 40)${T_RESET}\n"
+# The same line, marked: arrow in front and a background behind it.
+ui_marked() {
+    local text="${1/#    /  ❯ }"
+    [[ -z "$T_RESET" ]] || text="${text//"$T_RESET"/"$T_RESET$T_BG_SELECT"}"
+    printf '  %s%*s%s\r%s%s%s' "$T_BG_SELECT" "$(( (TERM_COLS > 96 ? 96 : TERM_COLS) - 4 ))" "" "$T_RESET" "$T_BG_SELECT" "$text" "$T_RESET"
 }
 
-# Separator between menu sections
-ui_menu_sep() {
-    printf "\n"
+# ui_menu FUNCTION [SECONDS]: shows the screen that FUNCTION prints and waits for a
+# key. The up and down arrows mark one of its menu_option lines, Enter chooses it.
+# Sets KEY. After SECONDS without a key it returns 1, time to draw again; without
+# SECONDS it does so only while the Web UI can change things behind our back, and
+# with "-" never.
+# FUNCTION runs in a subshell: what it sets is lost.
+declare -A UI_MARK=()
+ui_menu() {
+    local fn="$1" wait="${2:-}" lines=() keys=() rows=() i line out mark rc top=0 bottom frame hint
+    [[ "$wait" != "-" ]] || wait=""
+    [[ -n "${2:-}" || "$(db_get_config web_ui_enabled 2>/dev/null)" != "true" ]] || wait=7
+    get_term_size
+    frame=$(UI_FRAME=1; "$fn")
+    while IFS= read -r line; do
+        if [[ "$line" == *$'\001'* ]]; then
+            keys+=("${line#*$'\001'}"); keys[-1]="${keys[-1]%%$'\002'*}"
+            rows+=(${#lines[@]}); line="${line%%$'\001'*}${line#*$'\002'}"
+        fi
+        lines+=("$line")
+    done <<< "$frame"
+    # Too long for the window: first the empty lines go, then the screen scrolls.
+    for (( i = ${#lines[@]} - 1; i > 0 && ${#lines[@]} >= TERM_ROWS; i-- )); do
+        [[ -z "${lines[i]}" ]] || continue
+        lines=("${lines[@]:0:i}" "${lines[@]:i+1}")
+        for mark in "${!rows[@]}"; do (( rows[mark] > i )) && rows[mark]=$((rows[mark] - 1)); done
+    done
+    mark="${UI_MARK[$fn]:--1}"; (( mark < ${#keys[@]} )) || mark=-1
+
+    while true; do
+        bottom=$((top + TERM_ROWS - 1))
+        if (( mark >= 0 )); then
+            (( rows[mark] < bottom )) || top=$((rows[mark] - TERM_ROWS + 2))
+            (( rows[mark] >= top )) || top=${rows[mark]}
+            (( mark > 0 )) || (( rows[mark] >= TERM_ROWS - 1 )) || top=0
+        fi
+        # Lines never wrap: a wrapped one would move everything below it.
+        out=$'\033[?25l\033[?7l\033[H'
+        for (( i = top; i < ${#lines[@]} && i < top + TERM_ROWS - 1; i++ )); do
+            if (( mark >= 0 && rows[mark] == i )); then line=$(ui_marked "${lines[i]}"); else line="${lines[i]}"; fi
+            out+=$'\033[2K'"$line"$'\n'
+        done
+        printf '%s' "$out"$'\033[J\033[?7h'
+
+        ui_get_key "$wait"; rc=$?
+        if (( rc == 1 )); then KEY=""; return 1; fi
+        if (( rc == 2 )); then KEY=""; ui_input_closed; return 0; fi
+        case "$KEY" in
+            UP|DOWN)
+                (( ${#keys[@]} > 0 )) || continue
+                if [[ "$KEY" == DOWN ]]; then mark=$(( (mark + 1) % ${#keys[@]} ))
+                else mark=$(( mark <= 0 ? ${#keys[@]} - 1 : mark - 1 )); fi
+                UI_MARK[$fn]=$mark ;;
+            LEFT|RIGHT|OTHER) ;;
+            "") if (( mark >= 0 )); then KEY="${keys[mark]}"; return 0; fi ;;
+            *) unset "UI_MARK[$fn]"; return 0 ;;
+        esac
+    done
 }
+
+# Last lines of a menu screen
+ui_menu_footer() { ui_draw_footer "↑ ↓ Enter  or the key in brackets"; }
 
 # ─── Data Display ─────────────────────────────────────────────────────────────
 
@@ -495,162 +337,103 @@ ui_kv() {
     printf "%*s${T_CYAN}%-14s${T_RESET} ${T_WHITE}%s${T_RESET}\n" "$indent" "" "$key:" "$value"
 }
 
-# Tree-style list item
-ui_tree() {
-    local prefix="$1"
-    local label="$2"
-    local value="$3"
-    local last="${4:-false}"
-    
-    if [[ "$last" == "true" ]]; then
-        printf "    └─ ${T_GRAY}%-12s${T_RESET} ${T_WHITE}%s${T_RESET}\n" "$label" "$value"
-    else
-        printf "    ├─ ${T_GRAY}%-12s${T_RESET} ${T_WHITE}%s${T_RESET}\n" "$label" "$value"
-    fi
-}
-
-# Table header
-ui_table_header() {
-    local cols=("$@")
-    printf "    ${T_BOLD}"
-    for col in "${cols[@]}"; do
-        printf "%-16s" "$col"
-    done
-    printf "${T_RESET}\n"
-    printf "    ${T_GRAY}$(ui_repeat '─' $(( ${#cols[@]} * 16 )))${T_RESET}\n"
-}
-
-# Table row
-ui_table_row() {
-    local cols=("$@")
-    printf "    "
-    for col in "${cols[@]}"; do
-        printf "%-16s" "$col"
-    done
-    printf "\n"
-}
-
 # ─── Progress & Loading ───────────────────────────────────────────────────────
 
-ui_progress() {
-    local label="$1"
-    local percent="$2"
-    local width=30
-    local filled=$(( percent * width / 100 ))
-    local empty=$(( width - filled ))
-    
-    printf "    %-20s ${T_CYAN}[" "$label"
-    printf "$(ui_repeat '#' $filled)"
-    printf "${T_WHITE}$(ui_repeat '.' $empty)"
-    printf "${T_CYAN}]${T_RESET} ${T_WHITE}%3d%%${T_RESET}\n" "$percent"
-}
-
-ui_spinner() {
-    local label="$1"
-    local chars='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
-    local i=0
-    while true; do
-        printf "\r    ${T_CYAN}%s${T_RESET} %s " "${chars:i:1}" "$label"
-        ((i = (i + 1) % ${#chars}))
-        sleep 0.1
-    done
-}
-
 # ─── Input Components ─────────────────────────────────────────────────────────
+
+# Input ended (terminal closed, pipe empty). Screens loop until they get a key,
+# so the program has to stop. These readers run in $( ), hence the signal.
+ui_input_closed() {
+    [[ "${BASH_SOURCE[0]:-$0}" == "$0" ]] && kill -HUP $$
+}
+
+# Reads one key into KEY. Arrow and function keys arrive as several bytes starting
+# with ESC; they become one word, so they never act as "Back" plus a letter.
+# Returns 0 for a key (Enter = empty KEY), 1 for a timeout, 2 at the end of input.
+ui_get_key() {
+    local rc more
+    KEY=""
+    IFS= read -rsn1 ${1:+-t "$1"} KEY 2>/dev/null; rc=$?
+    if (( rc > 128 )); then return 1; elif (( rc != 0 )); then return 2; fi
+    [[ "$KEY" == $'\x1b' ]] || return 0
+    IFS= read -rsn1 -t 0.1 more 2>/dev/null && [[ -n "$more" ]] || return 0
+    KEY="OTHER"
+    [[ "$more" == "[" || "$more" == "O" ]] || return 0
+    while IFS= read -rsn1 -t 0.1 more 2>/dev/null; do
+        case "$more" in
+            A) KEY="UP" ;; B) KEY="DOWN" ;; C) KEY="RIGHT" ;; D) KEY="LEFT" ;;
+            [0-9\;\[]) continue ;;
+        esac
+        break
+    done
+    return 0
+}
 
 ui_prompt() {
     local label="$1"
     local default="${2:-}"
-    local result
-    
+    local result tty rc
+
     if [[ -n "$default" ]]; then
         printf "    ${T_CYAN}❯${T_RESET} %s ${T_WHITE}[%s]${T_RESET}: " "$label" "$default" >&2
     else
         printf "    ${T_CYAN}❯${T_RESET} %s: " "$label" >&2
     fi
-    
-    stty echo 2>/dev/null
-    read -r result
-    stty -echo 2>/dev/null
+
+    tty=$(stty -g 2>/dev/null) && stty echo 2>/dev/null
+    read -r result; rc=$?
+    [[ -n "$tty" ]] && stty "$tty" 2>/dev/null
+    if (( rc != 0 )) && [[ -z "$result" ]]; then ui_input_closed; fi
+    # Arrow keys at a text prompt leave their codes in the line.
+    result="${result//$'\x1b'[\[O]?/}"
     echo "${result:-$default}"
+}
+
+# pick_index MAX: ask for a list number. Prints the zero-based index.
+# Returns 1 on an empty or invalid answer.
+pick_index() {
+    local max="$1" n
+    n=$(ui_prompt "Select #")
+    [[ -n "$n" ]] || return 1
+    if ! [[ "$n" =~ ^[0-9]{1,6}$ ]] || (( 10#$n < 1 || 10#$n > max )); then
+        log_error "Please enter a number from 1 to $max."
+        sleep 1
+        return 1
+    fi
+    echo $(( 10#$n - 1 ))
 }
 
 ui_confirm() {
     local message="$1"
-    local response
     printf "    ${T_YELLOW}⚠${T_RESET} %s ${T_DIM}[y/N]${T_RESET} " "$message"
-    read -rsn1 response
-    printf "%s\n" "$response"
-    if [[ "$response" == "y" || "$response" == "Y" ]]; then
-        return 0
-    else
-        return 1
-    fi
-}
-
-ui_confirm_danger() {
-    local action="$1"
-    local code=$(printf "%04d" $((RANDOM % 10000)))
-    
-    printf "\n"
-    ui_box_danger "DANGER ZONE" \
-        "You are about to: $action" \
-        "" \
-        "This action cannot be undone."
-    
-    printf "\n    To confirm, type: ${T_BOLD}${T_RED}%s${T_RESET}\n" "$code"
-    printf "    ${T_CYAN}❯${T_RESET} "
-    
-    local input
-    read -r input
-    [[ "$input" == "$code" ]]
+    ui_get_key
+    printf "%s\n" "$KEY"
+    [[ "$KEY" == "y" || "$KEY" == "Y" ]]
 }
 
 ui_wait_key() {
     local message="${1:-Press any key to continue...}"
     printf "\n    ${T_DIM}%s${T_RESET}" "$message"
-    read -rsn1
+    ui_get_key
     printf "\n"
 }
 
+# Prints the key. Empty output means Enter, or a timeout (time to redraw).
 ui_read_key() {
-    local key
+    local timeout=""
     # Only use timeout when Web UI is enabled (for sync updates)
     # CLI-only mode doesn't need polling since there's no Web UI to sync with
-    if [[ "$(db_get_config web_ui_enabled)" == "true" ]]; then
-        read -rsn1 -t 7 key 2>/dev/null
-    else
-        read -rsn1 key 2>/dev/null
-    fi
-    echo "$key"
+    [[ "$(db_get_config web_ui_enabled)" == "true" ]] && timeout=7
+    ui_get_key "$timeout"
+    [[ $? -eq 2 ]] && ui_input_closed
+    printf '%s\n' "$KEY"
 }
 
-# Alias for compatibility
+# Same, but always waits for a key
 read_key_static() {
-    local key
-    read -rsn1 key 2>/dev/null
-    echo "$key"
-}
-
-# ─── Help Overlay ─────────────────────────────────────────────────────────────
-
-ui_help_overlay() {
-    local title="$1"
-    shift
-    local lines=("$@")
-    
-    ui_draw_header_mini "Help: $title"
-    
-    ui_box_info "About This Screen" "${lines[@]}"
-    
-    printf "\n"
-    ui_menu_group "Keyboard Shortcuts"
-    ui_kv "[B/Esc]" "Go back"
-    ui_kv "[Q]" "Quit application"
-    ui_kv "[?]" "Show this help"
-    ui_kv "[/]" "Command palette"
-    
-    ui_wait_key
+    ui_get_key
+    [[ $? -eq 2 ]] && ui_input_closed
+    printf '%s\n' "$KEY"
 }
 
 # ─── Messages & Logging ───────────────────────────────────────────────────────
@@ -669,85 +452,50 @@ exit_with_error() {
 
 # ─── Legacy Compatibility Layer ───────────────────────────────────────────────
 
-clear_screen() { ui_clear; }
-hide_cursor() { ui_hide_cursor; }
 show_cursor() { ui_show_cursor; }
 
-show_banner() { ui_draw_header; }
-section() { printf "\n    ${T_ORANGE}${T_BOLD}▸ %s${T_RESET}\n" "$1"; ui_rule; }
+section() { printf "\n    ${T_GREEN}${T_BOLD}▸ %s${T_RESET}\n" "$1"; ui_rule; }
 menu_option() { ui_menu_item "$@"; }
 show_footer() { ui_draw_footer "$@"; }
-draw_box() { ui_box "$@"; }
 prompt() { ui_prompt "$@"; }
 confirm() { ui_confirm "$@"; }
 wait_key() { ui_wait_key "$@"; }
 read_key() { ui_read_key; }
-draw_line() { ui_repeat "${1:-─}" "${2:-$TERM_COLS}"; }
 
 # ─── Help Screen ──────────────────────────────────────────────────────────────
 
 show_help_screen() {
     while true; do
-        ui_clear
-        printf "${T_GREEN}${T_BOLD}"
-        cat << 'HELP_BANNER'
-    ╔══════════════════════════════════════════════════════════════════════╗
-    ║                         SAMNET HELP CENTER                          ║
-    ╚══════════════════════════════════════════════════════════════════════╝
-HELP_BANNER
-        printf "${T_RESET}\n"
+        ui_draw_header_mini "Help"
         
-        printf "    ${T_CYAN}${T_BOLD}NAVIGATION${T_RESET}\n"
-        printf "    ${T_WHITE}────────────────────────────────────────────────────────${T_RESET}\n"
-        printf "    ${T_GREEN}↑/↓${T_RESET}  or  ${T_GREEN}j/k${T_RESET}     Navigate menu items\n"
-        printf "    ${T_GREEN}Enter${T_RESET}              Select/confirm\n"
-        printf "    ${T_GREEN}B${T_RESET} or ${T_GREEN}Esc${T_RESET}          Go back\n"
-        printf "    ${T_GREEN}Q${T_RESET}                  Quit application\n"
-        printf "    ${T_GREEN}H${T_RESET}                  Show this help\n"
-        printf "    ${T_GREEN}A${T_RESET}                  About SamNet\n\n"
+        printf "    ${T_CYAN}${T_BOLD}KEYS${T_RESET}\n"
+        printf "    ${T_GREEN}↑ ↓ Enter${T_RESET}          Mark a menu line and open it\n"
+        printf "    ${T_GREEN}1-9, letters${T_RESET}       Choose the menu item with that key (no Enter)\n"
+        printf "    ${T_GREEN}B${T_RESET} or ${T_GREEN}Esc${T_RESET}           Go back\n"
+        printf "    ${T_GREEN}P${T_RESET} or ${T_GREEN}/${T_RESET}             Command palette (main menu)\n"
+        printf "    ${T_GREEN}Q${T_RESET}                  Quit (main menu)\n\n"
         
-        printf "    ${T_CYAN}${T_BOLD}PEER MANAGEMENT${T_RESET}\n"
-        printf "    ${T_WHITE}────────────────────────────────────────────────────────${T_RESET}\n"
-        printf "    ${T_WHITE}Add Peer${T_RESET}           Create a new VPN client\n"
-        printf "    ${T_WHITE}List Peers${T_RESET}         View all connected clients\n"
-        printf "    ${T_WHITE}Remove Peer${T_RESET}        Delete a client and revoke access\n"
-        printf "    ${T_WHITE}Show QR Code${T_RESET}       Display QR for mobile setup\n\n"
-        
-        printf "    ${T_CYAN}${T_BOLD}SYSTEM OPERATIONS${T_RESET}\n"
-        printf "    ${T_WHITE}────────────────────────────────────────────────────────${T_RESET}\n"
-        printf "    ${T_WHITE}Status${T_RESET}             View WireGuard tunnel status\n"
-        printf "    ${T_WHITE}Config${T_RESET}             Edit server configuration\n"
-        printf "    ${T_WHITE}Logs${T_RESET}               View system logs\n"
-        printf "    ${T_WHITE}Restart${T_RESET}            Restart WireGuard service\n\n"
-        
-        printf "    ${T_CYAN}${T_BOLD}ADVANCED TOOLS${T_RESET}\n"
-        printf "    ${T_WHITE}────────────────────────────────────────────────────────${T_RESET}\n"
-        printf "    ${T_WHITE}Troubleshooter${T_RESET}     Auto-detect and fix issues\n"
-        printf "    ${T_WHITE}Repair Wizard${T_RESET}      Rebuild critical configs\n"
-        printf "    ${T_WHITE}DDNS Setup${T_RESET}         Configure Dynamic DNS\n"
-        printf "    ${T_WHITE}Watch Mode${T_RESET}         Live traffic dashboard\n"
-        printf "    ${T_WHITE}Benchmarks${T_RESET}         Test system performance\n"
-        printf "    ${T_WHITE}Export Diag${T_RESET}        Generate support bundle\n\n"
+        printf "    ${T_CYAN}${T_BOLD}WHERE TO FIND THINGS${T_RESET}\n"
+        printf "    ${T_WHITE}Add a device${T_RESET}       Peer Management > 1, or 2 with an end date\n"
+        printf "    ${T_WHITE}QR code${T_RESET}            Peer Management > 9\n"
+        printf "    ${T_WHITE}Data limits${T_RESET}        Peer Management > 6\n"
+        printf "    ${T_WHITE}Backup, restore${T_RESET}    Peer Management > M\n"
+        printf "    ${T_WHITE}Open a port${T_RESET}        Security & Access > 1\n"
+        printf "    ${T_WHITE}Something broke${T_RESET}    Observability > 3, Install / Repair > 3\n\n"
         
         printf "    ${T_CYAN}${T_BOLD}WEB UI${T_RESET}\n"
-        printf "    ${T_WHITE}────────────────────────────────────────────────────────${T_RESET}\n"
-        printf "    ${T_WHITE}Default Username:${T_RESET}  ${T_GREEN}admin${T_RESET}\n"
-        printf "    ${T_WHITE}Default Password:${T_RESET}  ${T_GREEN}changeme${T_RESET}\n"
-        printf "    ${T_WHITE}Access:${T_RESET}            HTTP on port 80 (local network)\n"
-        printf "    ${T_DIM}Enable via: Main Menu → Install/Repair → Enable Web UI${T_RESET}\n\n"
+        printf "    ${T_WHITE}Address:${T_RESET}           %s, when enabled in the installer\n" "$(get_ui_url)"
+        printf "    ${T_WHITE}Login:${T_RESET}             admin, first password in $CRED_FILE\n"
+        printf "    ${T_WHITE}Password lost:${T_RESET}     sudo samnet --reset-password\n\n"
         
-        printf "    ${T_CYAN}${T_BOLD}PORTS REQUIRED${T_RESET}\n"
-        printf "    ${T_WHITE}────────────────────────────────────────────────────────${T_RESET}\n"
-        printf "    ${T_WHITE}51820/UDP${T_RESET}          WireGuard VPN traffic\n"
-        printf "    ${T_WHITE}80/TCP${T_RESET}             Web UI (optional, if enabled)\n\n"
+        printf "    ${T_CYAN}${T_BOLD}PORTS${T_RESET}\n"
+        printf "    ${T_WHITE}%s/UDP${T_RESET}          WireGuard. Forward it on your router.\n" "$(get_listen_port)"
+        printf "    ${T_WHITE}%-18s${T_RESET} Web UI, if enabled (443 with HTTPS)\n\n" "$(get_ui_port)/TCP"
         
         printf "    ${T_CYAN}${T_BOLD}COMMAND LINE${T_RESET}\n"
-        printf "    ${T_WHITE}────────────────────────────────────────────────────────${T_RESET}\n"
-        printf "    ${T_WHITE}samnet${T_RESET}             Launch interactive TUI\n"
-        printf "    ${T_WHITE}samnet --update${T_RESET}    Check for and apply updates\n"
-        printf "    ${T_WHITE}samnet --status${T_RESET}    Show system status\n"
-        printf "    ${T_WHITE}samnet -z${T_RESET}          Zero-touch install\n"
-        printf "    ${T_WHITE}samnet --uninstall${T_RESET} Remove SamNet-WG\n\n"
+        printf "    ${T_WHITE}samnet peer add NAME${T_RESET}   Create a peer without the menu\n"
+        printf "    ${T_WHITE}samnet peer qr NAME${T_RESET}    Show its QR code\n"
+        printf "    ${T_WHITE}samnet --help${T_RESET}          All commands\n\n"
         
         ui_draw_footer "[B] Back"
         
@@ -779,25 +527,24 @@ ABOUT_BANNER
         printf "    ${T_CYAN}${T_BOLD}WireGuard Orchestrator & Management Platform${T_RESET}\n\n"
         
         printf "    ${T_WHITE}Version:${T_RESET}     ${T_GREEN}${SAMNET_VERSION}${T_RESET}\n"
-        printf "    ${T_WHITE}Author:${T_RESET}      ${T_CYAN}${AUTHOR}${T_RESET}\n"
-        printf "    ${T_WHITE}Website:${T_RESET}     ${T_CYAN}${WEBSITE}${T_RESET}\n"
         printf "    ${T_WHITE}License:${T_RESET}     ${T_DIM}MIT License${T_RESET}\n\n"
         
         printf "    ${T_WHITE}────────────────────────────────────────────────────────${T_RESET}\n\n"
         
-        printf "    ${T_DIM}SamNet-WG is an enterprise-grade WireGuard VPN management${T_RESET}\n"
-        printf "    ${T_DIM}platform designed for simplicity and security. It provides${T_RESET}\n"
-        printf "    ${T_DIM}zero-touch installation, automatic peer management, and a${T_RESET}\n"
-        printf "    ${T_DIM}beautiful terminal interface for self-hosted VPN servers.${T_RESET}\n\n"
+        printf "    ${T_DIM}Sets up a WireGuard VPN server and manages its clients from${T_RESET}\n"
+        printf "    ${T_DIM}this menu, the command line or an optional web page.${T_RESET}\n\n"
         
         printf "    ${T_WHITE}────────────────────────────────────────────────────────${T_RESET}\n\n"
         
         printf "    ${T_CYAN}${T_BOLD}System Locations:${T_RESET}\n"
-        printf "    ${T_WHITE}Install Dir:${T_RESET}   ${T_DIM}/opt/samnet${T_RESET}\n"
-        printf "    ${T_WHITE}Database:${T_RESET}      ${T_DIM}/var/lib/samnet-wg${T_RESET}\n"
-        printf "    ${T_WHITE}Logs:${T_RESET}          ${T_DIM}/var/log/samnet-wg${T_RESET}\n"
-        printf "    ${T_WHITE}WG Config:${T_RESET}     ${T_DIM}/etc/wireguard${T_RESET}\n"
-        printf "    ${T_WHITE}Auth File:${T_RESET}     ${T_DIM}/opt/samnet/credentials.txt${T_RESET}\n\n"
+        printf "    ${T_WHITE}Program:${T_RESET}       ${T_DIM}$INSTALL_DIR${T_RESET}\n"
+        printf "    ${T_WHITE}Clients:${T_RESET}       ${T_DIM}$CLIENT_DIR${T_RESET}\n"
+        printf "    ${T_WHITE}Database:${T_RESET}      ${T_DIM}$DB_PATH${T_RESET}\n"
+        printf "    ${T_WHITE}WireGuard:${T_RESET}     ${T_DIM}$WG_CONF${T_RESET}\n"
+        printf "    ${T_WHITE}Firewall:${T_RESET}      ${T_DIM}/etc/samnet, /etc/samnet-ports.nft${T_RESET}\n"
+        printf "    ${T_WHITE}Backups:${T_RESET}       ${T_DIM}$BACKUP_DIR${T_RESET}\n"
+        printf "    ${T_WHITE}First login:${T_RESET}   ${T_DIM}$CRED_FILE${T_RESET}\n"
+        printf "    ${T_WHITE}Logs:${T_RESET}          ${T_DIM}journalctl -u wg-quick@wg0, docker logs samnet-wg-api${T_RESET}\n\n"
         
         printf "    ${T_GREEN}★${T_RESET} ${T_DIM}Built with love for the self-hosting community${T_RESET}\n"
         printf "    ${T_GREEN}★${T_RESET} ${T_DIM}Powered by WireGuard® - the modern VPN protocol${T_RESET}\n"
@@ -819,42 +566,36 @@ ABOUT_BANNER
 
 # Early dependency check - runs BEFORE TUI starts
 ensure_early_dependencies() {
-    local missing=()
-    
-    # Critical dependencies that must be present
-    command -v sqlite3 &>/dev/null || missing+=("sqlite3")
-    command -v curl &>/dev/null || missing+=("curl")
-    command -v ip &>/dev/null || missing+=("iproute2")
-    command -v wg &>/dev/null || missing+=("wireguard-tools")
-    
-    if [[ ${#missing[@]} -gt 0 ]]; then
-        echo -e "${T_GREEN}${T_BOLD}[SamNet]${T_RESET} Checking dependencies..."
-        echo -e "${T_DIM}  Missing: ${missing[*]}${T_RESET}"
-        echo -e "${T_GREEN}  Installing required packages (this may take a moment)...${T_RESET}"
-        
-        # Detect package manager and install with PROGRESS
-        if command -v apt-get &>/dev/null; then
-            apt-get update
-            apt-get install -y "${missing[@]}"
-        elif command -v dnf &>/dev/null; then
-            dnf install -y "${missing[@]}"
-        elif command -v yum &>/dev/null; then
-            yum install -y "${missing[@]}"
-        elif command -v pacman &>/dev/null; then
-            pacman -Sy --noconfirm "${missing[@]}"
-        else
-            echo -e "${T_RED}ERROR: Could not detect package manager.${T_RESET}"
-            echo "Please install manually: ${missing[*]}"
-            exit 1
-        fi
-        
-        if [[ $? -eq 0 ]]; then
-             echo -e "${T_GREEN}✓ Dependencies installed successfully${T_RESET}"
-        else
-             echo -e "${T_RED}✗ Installation failed. Please check your internet connection or package manager.${T_RESET}"
-             exit 1
-        fi
+    local missing=() need=() cmd rhel=false
+    command -v dnf &>/dev/null && ! command -v apt-get &>/dev/null && rhel=true
+
+    for cmd in sqlite3 curl ip wg; do
+        command -v "$cmd" &>/dev/null && continue
+        missing+=("$cmd")
+        case "$cmd:$rhel" in
+            sqlite3:true) need+=(sqlite) ;;
+            ip:true)      need+=(iproute) ;;
+            ip:false)     need+=(iproute2) ;;
+            wg:*)         need+=(wireguard-tools) ;;
+            *)            need+=("$cmd") ;;
+        esac
+    done
+    [[ ${#missing[@]} -eq 0 ]] && return 0
+
+    echo -e "${T_GREEN}${T_BOLD}[SamNet]${T_RESET} Installing required packages: ${need[*]}"
+    if command -v apt-get &>/dev/null; then
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get -o DPkg::Lock::Timeout=120 update
+        apt-get -o DPkg::Lock::Timeout=120 install -y "${need[@]}"
+    elif [[ "$rhel" == "true" ]]; then
+        # Older RHEL-likes ship wireguard-tools in EPEL only.
+        dnf install -y "${need[@]}" || { dnf install -y epel-release; dnf install -y "${need[@]}"; }
     fi
+
+    for cmd in "${missing[@]}"; do
+        command -v "$cmd" &>/dev/null || exit_with_error "Could not install: ${need[*]}. Install them by hand and try again."
+    done
+    log_success "Dependencies installed"
 }
 
 check_root() {
@@ -864,78 +605,7 @@ check_root() {
     fi
 }
 
-detect_public_ip() {
-    local sources=(
-        "https://ifconfig.me"
-        "https://icanhazip.com"
-        "https://ipinfo.io/ip"
-        "https://api.ipify.org"
-    )
-    local ips=()
-    
-    for url in "${sources[@]}"; do
-        local ip=$(curl --silent --max-time 5 -4 "$url" 2>/dev/null | tr -d '[:space:]')
-        if [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            ips+=("$ip")
-        fi
-    done
-    
-    # Fallback to local interface IP detection if external services fail
-    if [[ ${#ips[@]} -lt 2 ]]; then
-        [[ -n "${SAMNET_WAN_IP:-}" ]] && echo "$SAMNET_WAN_IP" && return 0
-        # Local interface fallback
-        local local_ip=$(ip route get 8.8.8.8 2>/dev/null | awk '{print $7; exit}')
-        if [[ "$local_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            log_warn "Using local interface IP as fallback: $local_ip"
-            echo "$local_ip"
-            return 0
-        fi
-        return 1
-    fi
-    
-    printf '%s\n' "${ips[@]}" | sort | uniq -c | sort -rn | head -1 | awk '{print $2}'
-}
-
-validate_interface() {
-    local iface="$1"
-    [[ "$iface" =~ ^[a-zA-Z0-9_-]+$ ]] || return 1
-    ip link show "$iface" &>/dev/null
-}
-
-run_preflight_checks() {
-    log_info "Running pre-flight checks..."
-    local failed=0
-    
-    # Check for 1GB free (500MB base + 500MB for Docker images)
-    # Check for 1GB free (500MB base + 500MB for Docker images)
-    local free_mb=$(df -m /var 2>/dev/null | tail -1 | awk '{print $4}')
-    if [[ ${free_mb:-0} -lt 1000 ]]; then
-        log_warn "Insufficient disk: ${free_mb}MB (need 1GB+ for Docker images)"
-        log_info "Attempting to free space..."
-        docker image prune -f >/dev/null 2>&1 || true
-    fi
-    
-    # Critical checks (must pass)
-    if ! lsmod 2>/dev/null | grep -q wireguard && ! modprobe wireguard 2>/dev/null; then
-        log_error "WireGuard module required but not available"
-        ((failed++))
-    fi
-    
-    for port in 51820 80 8080; do
-        if ss -tuln 2>/dev/null | grep -q ":$port "; then
-            log_warn "Port $port in use"
-        fi
-    done
-    
-    if ! curl --silent --max-time 5 https://google.com &>/dev/null; then
-        log_warn "No internet connectivity"
-    fi
-    
-    [[ $failed -gt 0 ]] && return 1
-    log_success "Pre-flight checks passed"
-}
-
-sanitize_input() { echo "${1//\'/\'\'}"; }
+sanitize_input() { printf '%s' "${1//\'/\'\'}"; }
 
 validate_key() {
     [[ "$1" =~ ^[a-zA-Z0-9_]+$ ]] || { log_error "Invalid key: $1"; return 1; }
@@ -947,73 +617,51 @@ validate_key() {
 
 ensure_db_init() {
     mkdir -p "$(dirname "$DB_PATH")" && chmod 700 "$(dirname "$DB_PATH")"
-    
-    if [[ ! -f "$DB_PATH" ]]; then
-        log_info "Initializing database schema..."
-        sqlite3 -batch "$DB_PATH" <<SQL || exit_with_error "Failed to initialize database schema"
+    local is_new=false tables cols spec
+    [[ -s "$DB_PATH" ]] || is_new=true
+    if [[ "$is_new" == "true" ]]; then log_info "Initializing database schema..."; fi
+
+    # Same tables as services/api/migrations. Safe to run on every start.
+    ( umask 077; sqlite3 -batch -cmd ".timeout 5000" "$DB_PATH" ) <<SQL || exit_with_error "Failed to initialize database schema"
 CREATE TABLE IF NOT EXISTS system_config (key TEXT PRIMARY KEY, value TEXT);
-CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'viewer', failed_attempts INTEGER DEFAULT 0, lockout_until DATETIME);
+CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'viewer', failed_attempts INTEGER DEFAULT 0, lockout_until DATETIME, created_at DATETIME DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS sessions (id INTEGER PRIMARY KEY AUTOINCREMENT, token_hash TEXT UNIQUE NOT NULL, user_id INTEGER NOT NULL, created_at DATETIME NOT NULL, expires_at DATETIME NOT NULL);
-CREATE TABLE IF NOT EXISTS peers (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL, public_key TEXT UNIQUE NOT NULL, encrypted_private_key TEXT NOT NULL, allowed_ips TEXT NOT NULL, disabled INTEGER DEFAULT 0, last_handshake DATETIME, rx_bytes INTEGER DEFAULT 0, tx_bytes INTEGER DEFAULT 0, total_rx_bytes INTEGER DEFAULT 0, total_tx_bytes INTEGER DEFAULT 0, data_limit_gb INTEGER DEFAULT 0, expires_at INTEGER, created_at DATETIME DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS peers (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL, public_key TEXT UNIQUE NOT NULL, encrypted_private_key TEXT NOT NULL, allowed_ips TEXT NOT NULL, disabled INTEGER DEFAULT 0, disabled_reason TEXT, last_handshake DATETIME, rx_bytes INTEGER DEFAULT 0, tx_bytes INTEGER DEFAULT 0, total_rx_bytes INTEGER DEFAULT 0, total_tx_bytes INTEGER DEFAULT 0, data_limit_gb INTEGER DEFAULT 0, expires_at INTEGER, limit_period TEXT DEFAULT 'total', period_start INTEGER, client_routes TEXT, created_at DATETIME DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS historical_usage (id INTEGER PRIMARY KEY AUTOINCREMENT, peer_name TEXT NOT NULL, public_key TEXT, rx_bytes INTEGER DEFAULT 0, tx_bytes INTEGER DEFAULT 0, deleted_at DATETIME DEFAULT CURRENT_TIMESTAMP);
-CREATE TABLE IF NOT EXISTS audit_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, action TEXT NOT NULL, target TEXT, details TEXT, created_at DATETIME DEFAULT CURRENT_TIMESTAMP);
-CREATE TABLE IF NOT EXISTS system_state (key TEXT PRIMARY KEY, value TEXT);
-CREATE TABLE IF NOT EXISTS ip_pool (id INTEGER PRIMARY KEY AUTOINCREMENT, ip TEXT UNIQUE, used INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS audit_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, action TEXT NOT NULL, target TEXT, details TEXT, ip_address TEXT, created_at DATETIME DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS feature_flags (key TEXT PRIMARY KEY, enabled INTEGER DEFAULT 0, config TEXT, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP);
 CREATE INDEX IF NOT EXISTS idx_peers_public_key ON peers(public_key);
 CREATE INDEX IF NOT EXISTS idx_sessions_token_hash ON sessions(token_hash);
 SQL
-        chmod 600 "$DB_PATH"
-        log_success "Database initialized"
-    fi
-    
-    # Auto-migrate existing databases: add new columns if missing
-    if [[ -f "$DB_PATH" ]]; then
-        # Check if data_limit_gb column exists, if not add it (and related columns)
-        local has_limit=$(sqlite3 "$DB_PATH" "PRAGMA table_info(peers);" | grep -c "data_limit_gb" || echo "0")
-        if [[ "$has_limit" == "0" ]]; then
-            log_info "Migrating database schema..."
-            sqlite3 "$DB_PATH" "ALTER TABLE peers ADD COLUMN total_rx_bytes INTEGER DEFAULT 0;" 2>/dev/null
-            sqlite3 "$DB_PATH" "ALTER TABLE peers ADD COLUMN total_tx_bytes INTEGER DEFAULT 0;" 2>/dev/null
-            sqlite3 "$DB_PATH" "ALTER TABLE peers ADD COLUMN data_limit_gb INTEGER DEFAULT 0;" 2>/dev/null
-            sqlite3 "$DB_PATH" "ALTER TABLE peers ADD COLUMN disabled INTEGER DEFAULT 0;" 2>/dev/null
-            sqlite3 "$DB_PATH" "ALTER TABLE peers ADD COLUMN expires_at INTEGER;" 2>/dev/null
-            log_success "Database migrated"
-        fi
-    fi
+    chmod 600 "$DB_PATH"
+
+    # Columns that databases from older versions may not have.
+    cols=$(db_query "SELECT 'peers.' || name FROM pragma_table_info('peers') UNION ALL SELECT 'audit_logs.' || name FROM pragma_table_info('audit_logs');")
+    for spec in "peers total_rx_bytes INTEGER DEFAULT 0" "peers total_tx_bytes INTEGER DEFAULT 0" \
+                "peers rx_bytes INTEGER DEFAULT 0" "peers tx_bytes INTEGER DEFAULT 0" \
+                "peers data_limit_gb INTEGER DEFAULT 0" "peers disabled INTEGER DEFAULT 0" \
+                "peers disabled_reason TEXT" "peers expires_at INTEGER" \
+                "peers limit_period TEXT DEFAULT 'total'" "peers period_start INTEGER" "peers client_routes TEXT" "audit_logs ip_address TEXT"; do
+        local table="${spec%% *}" def="${spec#* }"
+        grep -qx "$table.${def%% *}" <<< "$cols" || db_exec "ALTER TABLE $table ADD COLUMN $def;"
+    done
+    db_migrate_usage
+    if [[ "$is_new" == "true" ]]; then log_success "Database initialized"; fi
+    return 0
 }
 
-# Database Abstraction (Handles Standalone vs Sync mode)
 db_query() {
     [[ ! -f "$DB_PATH" ]] && return 1
     command -v sqlite3 &>/dev/null || return 1
-    # Remove 2>/dev/null to allow seeing actual sqlite errors if they occur
-    sqlite3 -batch "$DB_PATH" "$1"
+    sqlite3 -batch -cmd ".timeout 5000" "$DB_PATH" "$1"
 }
 
+# Runs a statement and waits for other writers. Returns 1 when nothing was saved.
 db_exec() {
-    [[ ! -f "$DB_PATH" ]] && return 0 # No-op if DB not present
-    command -v sqlite3 &>/dev/null || return 0
-    
-    # Retry loop for locked DB (SQLITE_BUSY)
-    local retries=0
-    local max_retries=5
-    while [[ $retries -lt $max_retries ]]; do
-        # capturing error output
-        if err=$(sqlite3 -batch "$DB_PATH" "$1" 2>&1); then
-            return 0
-        else
-            # Check if locked
-            if [[ "$err" == *"database is locked"* ]]; then
-                ((retries++))
-                sleep 0.2
-                continue
-            else
-                # Genuine error
-                # log_error "DB Error: $err" # Uncomment for debug
-                return 1
-            fi
-        fi
-    done
+    [[ -f "$DB_PATH" ]] && command -v sqlite3 &>/dev/null || return 1
+    local err
+    err=$(sqlite3 -batch -bail -cmd ".timeout 5000" "$DB_PATH" "$1" 2>&1 >/dev/null) && return 0
+    log_debug "Database: $err"
     return 1
 }
 
@@ -1048,33 +696,6 @@ get_api_url() {
     # On Windows/Docker Desktop, host requests appear as Gateway IP, rejected by LocalhostOnly middleware.
     # We must use 'docker exec' for internal ops, but 'curl' for external status checks.
     echo "http://127.0.0.1:$(get_api_port)"
-}
-
-# Helper to execute internal API calls reliably on any OS/Network
-# Usage: api_call "GET|POST|PUT|DELETE" "/internal/..." [data_json]
-# Returns empty and non-zero exit if Docker/container unavailable (graceful fallback)
-api_call() {
-    local method="$1"
-    local path="$2"
-    local data="$3"
-    
-    # Check if Docker is available and container is running
-    if ! command -v docker &>/dev/null; then
-        return 1  # Docker not installed
-    fi
-    if ! docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^samnet-wg-api$"; then
-        return 1  # Container not running
-    fi
-    
-    # Use docker exec to run curl INSIDE the container (where localhost is trusted)
-    local cmd="curl -s -X $method http://127.0.0.1:$(get_api_port)$path"
-    
-    if [[ -n "$data" ]]; then
-        cmd="$cmd -H 'Content-Type: application/json' -d '$data'"
-    fi
-     
-    # Execute inside container
-    docker exec samnet-wg-api sh -c "$cmd" 2>/dev/null
 }
 
 # Check if a port is available
@@ -1115,1151 +736,1231 @@ int2ip() {
     echo "$(( (n >> 24) & 0xFF )).$(( (n >> 16) & 0xFF )).$(( (n >> 8) & 0xFF )).$(( n & 0xFF ))"
 }
 
-db_allocate_ip() {
-    local requested="${1:-}"
-    local lock_file="/var/run/samnet-ip-alloc.lock"
-    
-    # ─── CRITICAL SECTION LOCK ───
-    # Use fd 200 for locking to prevent race conditions during concurrent creates
-    exec 200>"$lock_file"
-    if ! flock -x -w 5 200; then
-        log_error "Failed to acquire IP allocation lock."
-        return 1
-    fi
-    
-    # ─── ALLOCATE ───
-    # (Wrapped in subshell to unsure lock releases on return/exit)
-    (
-        # Check if we should use DB sync or Standalone Switch
-        local use_db=false
-        if [[ -f "$DB_PATH" ]] && command -v sqlite3 &>/dev/null; then
-            if [[ "$(sqlite3 "$DB_PATH" "SELECT value FROM system_config WHERE key='web_ui_enabled';" 2>/dev/null)" == "true" ]]; then
-                use_db=true
-            fi
-        fi
-
-        # Authoritative Subnet Discovery
-        local cidr="10.100.0.0/24"
-        if $use_db; then
-            cidr=$(db_get_config "subnet_cidr")
-        else
-            # Fallback to wg0.conf parsing for standalone mode
-            cidr=$(grep "Address" /etc/wireguard/wg0.conf 2>/dev/null | cut -d= -f2 | tr -d ' ' | cut -d, -f1)
-        fi
-        [[ -z "$cidr" ]] && cidr="10.100.0.0/24"
-        
-        local base_ip=$(echo "$cidr" | cut -d/ -f1)
-        local prefix=$(echo "$cidr" | cut -d/ -f2)
-        local base_int=$(ip2int "$base_ip")
-        local host_bits=$((32 - prefix))
-        local num_hosts=$(( 1 << host_bits ))
-        
-        # Exclusions
-        local used_ips
-        if $use_db; then
-            used_ips=$( (sqlite3 "$DB_PATH" "SELECT allowed_ips FROM peers;" 2>/dev/null | cut -d/ -f1; \
-                         grep -R "Address" "$INSTALL_DIR/clients" 2>/dev/null | cut -d= -f2 | tr -d ' ' | cut -d/ -f1) | sort -u )
-        else
-            used_ips=$(grep -R "Address" "$INSTALL_DIR/clients" 2>/dev/null | cut -d= -f2 | tr -d ' ' | cut -d/ -f1 | sort -u)
-        fi
-        
-        # Add server's own IP (usually .1) to used list
-        local server_ip=$(grep "Address" /etc/wireguard/wg0.conf 2>/dev/null | cut -d= -f2 | tr -d ' ' | cut -d/ -f1)
-        [[ -z "$server_ip" ]] && server_ip="${base_ip%.*}.1"
-        used_ips=$(printf "%s\n%s" "$used_ips" "$server_ip" | sort -u)
-
-        # 1. Handle Requested IP/Octet
-        if [[ -n "$requested" ]]; then
-            local target="$requested"
-            # If it's just an octet (1-254)
-            if [[ "$requested" =~ ^[0-9]+$ ]] && [[ "$requested" -ge 1 ]] && [[ "$requested" -lt $((num_hosts-1)) ]]; then
-                target=$(int2ip $((base_int + requested)))
-            fi
-            
-            # Validate target is in subnet and not network/broadcast
-            local target_int=$(ip2int "$target" 2>/dev/null)
-            if [[ -n "$target_int" ]] && [[ $target_int -gt $base_int ]] && [[ $target_int -lt $((base_int + num_hosts - 1)) ]]; then
-                if ! echo "$used_ips" | grep -qx "$target"; then
-                    echo "$target"
-                    exit 0
-                else
-                    # log_error "IP $target is already in use." # Quiet logic for internal func
-                    exit 1
-                fi
-            else
-                exit 1
-            fi
-        fi
-
-        # 2. Auto-generate: Scan for first free IP starting at .1
-        for (( i=1; i < num_hosts - 1; i++ )); do
-            local candidate_int=$((base_int + i))
-            local candidate=$(int2ip "$candidate_int")
-            if ! echo "$used_ips" | grep -qx "$candidate"; then
-                echo "$candidate"
-                exit 0
-            fi
-        done
-        exit 1
-    )
-    local result=$?
-    
-    # ─── UNLOCK ───
-    flock -u 200
-    
-    return $result
-}
-
-# Helper: Scan for peers (Unifies File + DB + Interface sources)
-# Returns a line-delimited list: NAME|IP|SOURCE|STATUS
-scan_peers() {
-    local client_dir="$INSTALL_DIR/clients"
-    declare -A peer_map_name  # Keys: Name
-    declare -A peer_map_ip
-    declare -A peer_map_src
-    local peer_ids=() # Order preservation
-
-    # 1. Source: Filesystem (Primary for Mode A)
-    if [[ -d "$client_dir" ]]; then
-        for conf in "$client_dir"/*.conf; do
-            [[ -e "$conf" ]] || continue
-            local n=$(basename "$conf" .conf)
-            local ip=$(grep "Address" "$conf" 2>/dev/null | cut -d= -f2 | tr -d ' ' | cut -d/ -f1)
-            [[ -z "$ip" ]] && ip="Unknown"
-            
-            peer_map_name["$n"]="$n"
-            peer_map_ip["$n"]="$ip"
-            peer_map_src["$n"]="FILE"
-            peer_ids+=("$n")
-        done
-    fi
-
-    # 2. Source: Database (Primary for Mode B, overwrites File info if cheaper/richer)
-    if [[ -f "$DB_PATH" ]] && command -v sqlite3 &>/dev/null; then
-        while IFS='|' read -r n ip disabled; do
-            [[ -z "$n" ]] && continue
-            local status="ACTIVE"
-            [[ "$disabled" == "1" ]] && status="DISABLED"
-            
-            # If existed in file, just update metadata. If new, add.
-            if [[ -z "${peer_map_name[$n]}" ]]; then
-                peer_ids+=("$n")
-            fi
-            peer_map_name["$n"]="$n"
-            peer_map_ip["$n"]="$ip"
-            peer_map_src["$n"]="DB"
-        done < <(sqlite3 -separator '|' "$DB_PATH" "SELECT name, allowed_ips, disabled FROM peers ORDER BY name ASC;" 2>/dev/null)
-    fi
-
-    # 3. Source: Active Interface (Validation Layer)
-    local active_pubs=""
-    local transfer_dump=""
-    if command -v wg &>/dev/null && wg show wg0 &>/dev/null; then
-        active_pubs=$(wg show wg0 latest-handshakes)
-        transfer_dump=$(wg show wg0 transfer)
-    fi
-    
-    # 4. Usage Limits (Pre-fetch for performance)
-    declare -A peer_limits
-    declare -A peer_stored_usage
-    if [[ -f "$DB_PATH" ]]; then
-        while IFS='|' read -r n lim stored; do
-            [[ -n "$lim" && "$lim" != "0" ]] && peer_limits["$n"]=$lim
-            peer_stored_usage["$n"]=${stored:-0}
-        done < <(sqlite3 "$DB_PATH" "SELECT name, data_limit_gb, (total_rx_bytes + total_tx_bytes) FROM peers;")
-    fi
-
-    # Output Result
-    local sorted_names=$(printf "%s\n" "${peer_ids[@]}" | sort -u)
-    local g_mask=$(db_get_config "subnet_cidr" | cut -d/ -f2)
-    [[ -z "$g_mask" ]] && g_mask="24"
-
-    for n in $sorted_names; do
-        [[ -z "$n" ]] && continue
-        local ip="${peer_map_ip[$n]}"
-        local src="${peer_map_src[$n]}"
-        local status="UNKNOWN"
-
-        local display_ip="$ip"
-        if [[ "$display_ip" == *"/32" ]] || [[ "$display_ip" != *"/"* ]]; then
-             display_ip="${display_ip%%/*}/${g_mask}"
-        fi
-
-        # Determine Status
-        local disabled=0
-        if [[ "$src" == "DB" ]]; then
-            local db_st=$(sqlite3 "$DB_PATH" "SELECT disabled FROM peers WHERE name='$n';" 2>/dev/null)
-            [[ "$db_st" == "1" ]] && disabled=1
-        elif [[ "$src" == "FILE" ]]; then 
-            [[ -f "$INSTALL_DIR/clients/${n}.conf.disabled" ]] && disabled=1
-        fi
-        
-        # Check Limits
-        local is_over_limit=0
-        if [[ "${peer_limits[$n]}" ]]; then
-             local limit_bytes=$(( ${peer_limits[$n]} * 1024 * 1024 * 1024 ))
-             local stored=${peer_stored_usage[$n]}
-             local live=0
-             # Get pubkey to find live usage
-             local pub=$(db_query "SELECT public_key FROM peers WHERE name='$n';" 2>/dev/null)
-             if [[ -z "$pub" && -f "$client_dir/${n}.conf" ]]; then
-                 local priv=$(grep "PrivateKey" "$client_dir/${n}.conf" 2>/dev/null | cut -d= -f2 | tr -d ' ')
-                 [[ -n "$priv" ]] && pub=$(echo "$priv" | wg pubkey 2>/dev/null)
-             fi
-             
-             if [[ -n "$pub" && -n "$transfer_dump" ]]; then
-                 local rx=0 tx=0
-                 # Use substring match to be safer or awk exact
-                 # transfer_dump is: pubkey rx tx
-                 local line=$(echo "$transfer_dump" | grep "$pub")
-                 if [[ -n "$line" ]]; then
-                    read -r _ rx tx <<< "$line"
-                 fi
-                 live=$((rx + tx))
-             fi
-             
-             if (( stored + live > limit_bytes )); then
-                 is_over_limit=1
-             fi
-        fi
-        
-        if [[ "$is_over_limit" == "1" ]]; then
-            status="OVER LIMIT"
-        elif [[ "$disabled" == "1" ]]; then
-            status="OFFLINE"
-        else
-            # If enabled, check for handshake
-            # Need pubkey (might have fetched above or fetch now)
-            [[ -z "$pub" ]] && pub=$(db_query "SELECT public_key FROM peers WHERE name='$n';" 2>/dev/null)
-            if [[ -z "$pub" && -f "$client_dir/${n}.conf" ]]; then
-                 local priv=$(grep "PrivateKey" "$client_dir/${n}.conf" 2>/dev/null | cut -d= -f2 | tr -d ' ')
-                 [[ -n "$priv" ]] && pub=$(echo "$priv" | wg pubkey 2>/dev/null)
-            fi
-            
-            if [[ -n "$pub" ]] && echo "$active_pubs" | grep -q "$pub"; then
-                local ts=$(echo "$active_pubs" | grep "$pub" | awk '{print $2}')
-                if [[ "$ts" != "0" ]]; then 
-                    status="ONLINE ACTIVE"
-                else
-                    status="ACTIVE" 
-                fi
-            else
-                 status="ACTIVE"
-            fi
-        fi
-        
-        echo "$n|$display_ip|$src|$status"
-    done
-}
-
-# reconcile_db_with_files ensures the database matches the actual file state
-# (Crucial for recovery after being offline/shutdown)
-reconcile_db_with_files() {
-    [[ ! -f "$DB_PATH" ]] && return
-    
-    local client_dir="$INSTALL_DIR/clients"
-    [[ ! -d "$client_dir" ]] && return
-
-    # 0. Self-heal: Purge corrupt IP entries from DB (Fixes 0.0.0.0 ghost peers)
-    db_exec "DELETE FROM peers WHERE allowed_ips LIKE '/%' OR allowed_ips LIKE '0.0.0.0/%';"
-
-    # 1. Adopt new files into DB that aren't there yet
-    # (Enables CLI-to-Web UI sync even for manually added files)
-    for conf in "$client_dir"/*.conf; do
-        [[ -e "$conf" ]] || continue
-        local name=$(basename "$conf" .conf)
-        
-        # If not in DB, try to adopt it
-        if [[ -z "$(db_query "SELECT id FROM peers WHERE name='$name';")" ]]; then
-            local priv=$(grep "PrivateKey" "$conf" 2>/dev/null | cut -d= -f2 | tr -d ' ')
-            local full_addr=$(grep "Address" "$conf" 2>/dev/null | cut -d= -f2 | tr -d ' ')
-            local addr=$(echo "$full_addr" | cut -d/ -f1)
-            
-            # CRITICAL FIX: Validate IP before inserting to prevent 0.0.0.0/32 corruption
-            if [[ -n "$priv" && -n "$addr" && "$addr" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-                local pub=$(echo "$priv" | wg pubkey 2>/dev/null)
-                if [[ -n "$pub" ]]; then
-                    # CRITICAL: Always encrypt private key for DB if possible (allows Web UI visibility)
-                    local enc_priv=$(encrypt_peer_key "$priv")
-                    
-                    # Use full_addr if it has a slash, otherwise default to /32
-                    local insert_addr="$full_addr"
-                    [[ "$insert_addr" != *"/"* ]] && insert_addr="${addr}/32"
-                    db_exec "INSERT OR IGNORE INTO peers (name, public_key, encrypted_private_key, allowed_ips) VALUES ('$name', '$pub', '$enc_priv', '$insert_addr');"
-                fi
-            else
-                # If we have a file but it's invalid (no IP, or bad format), it's likely a ghost/corrupt file
-                # from a race condition. Delete it to prevent "0.0.0.0" phantom peers.
-                log_warn "Found invalid/corrupt peer config '$name'. Deleting..."
-                rm -f "$conf"
-                rm -f "${conf}.expiry"
-            fi
-        fi
-        
-        # 1.5 Handle Disabled State Sync (File -> DB)
-        # PRIORITY: Presence of file forces DB to Disabled (Safety).
-        # Absence of file does NOT force DB to Enabled (prevents race conditions).
-        # To enable a peer, the DB must be updated explicitly (via API or CLI Wizard).
-        if [[ -f "${conf}.disabled" ]]; then
-            db_exec "UPDATE peers SET disabled=1 WHERE name='$name' AND (disabled=0 OR disabled IS NULL);"
-        fi
-    done
-
-    # 2. Purge DB entries that have no physical file OR no WireGuard presence
-    
-    local web_ui_active=$(db_get_config web_ui_enabled)
-    local db_peers=$(db_query "SELECT name FROM peers;")
-    
-    for p in $db_peers; do
-        local is_disabled=$(db_query "SELECT disabled FROM peers WHERE name='$p';")
-        if [[ "$is_disabled" == "1" ]]; then
-            [[ ! -f "$client_dir/${p}.conf.disabled" ]] && touch "$client_dir/${p}.conf.disabled"
-        else
-            [[ -f "$client_dir/${p}.conf.disabled" ]] && rm -f "$client_dir/${p}.conf.disabled"
-        fi
-        
-        if [[ ! -f "$client_dir/${p}.conf" ]]; then
-            
-            # Reverse Sync: Restore local file from DB (enables CLI QR/Config view for WebUI peers)
-            if [[ "$web_ui_active" == "true" ]]; then
-                # Fetch encrypted details from DB
-                local enc_priv=$(db_query "SELECT encrypted_private_key FROM peers WHERE name='$p';")
-                
-                if [[ -n "$enc_priv" ]]; then
-                    # Attempt to decrypt using Master Key
-                    local priv=$(decrypt_peer_key "$enc_priv")
-                    
-                    if [[ -n "$priv" ]]; then
-                        # FIX: Use full CIDR from DB, don't force /32 (fixes mismatch with Web UI)
-                        local full_cidr=$(db_query "SELECT allowed_ips FROM peers WHERE name='$p';")
-                        
-                        local dns=$(db_get_config dns_server)
-                        [[ -z "$dns" ]] && dns="1.1.1.1" # Fallback
-                        local endpoint_addr=$(db_get_config server_ip)
-                        local endpoint_port=$(db_get_config wireguard_port)
-                        local srv_pub=$(cat /etc/wireguard/publickey 2>/dev/null)
-                        
-                        log_info "Restoring local config for '$p' from DB..."
-                        
-                        cat <<EOF > "$client_dir/${p}.conf"
-[Interface]
-PrivateKey = $priv
-Address = $full_cidr
-DNS = $dns
-
-[Peer]
-PublicKey = $srv_pub
-Endpoint = ${endpoint_addr}:${endpoint_port}
-AllowedIPs = 0.0.0.0/0
-PersistentKeepalive = 25
-EOF
-                        chmod 600 "$client_dir/${p}.conf"
-                        
-                        # Generate expiry marker if needed (optional)
-                        echo "$(date +%s)" > "$client_dir/${p}.conf.expiry"
-                        continue
-                    else
-                         log_warn "Failed to decrypt key for '$p'. Master Key or OpenSSL issue?"
-                    fi
-                fi
-                # CRITICAL: If Web UI is active, NEVER delete from DB just because file is missing/failed to regenerate.
-                continue
-            fi
-
-            # Standard Logic for CLI-only mode:
-            # If file is gone AND not in live WireGuard -> Delete from DB
-            if ! wg show wg0 peers 2>/dev/null | grep -q "$(db_query "SELECT public_key FROM peers WHERE name='$p';")"; then
-                db_exec "DELETE FROM peers WHERE name='$p';"
-            fi
-        fi
-    done
-}
-
-# ─── Backup & Restore (Migration Core) ───────────────────────────────────────
-
-do_backup() {
-    local target_dir="${1:-/root/samnet-backups}"
-    mkdir -p "$target_dir"
-    local timestamp=$(date +%Y%m%d-%H%M%S)
-    local archive="$target_dir/samnet-backup-$timestamp.tar.gz"
-    
-    log_step "Preparing backup archive..."
-    
-    # Create temp workspace
-    local tmp_dir=$(mktemp -d)
-    
-    # Copy critical state
-    cp "$DB_PATH" "$tmp_dir/samnet.db" 2>/dev/null
-    cp "/var/lib/samnet-wg/master.key" "$tmp_dir/master.key" 2>/dev/null
-    cp "$WG_CONF" "$tmp_dir/wg0.conf" 2>/dev/null
-    cp /etc/wireguard/privatekey "$tmp_dir/privatekey" 2>/dev/null
-    cp /etc/wireguard/publickey "$tmp_dir/publickey" 2>/dev/null
-    
-    # Bundle clients
-    mkdir -p "$tmp_dir/clients"
-    cp "$INSTALL_DIR/clients/"*.conf "$tmp_dir/clients/" 2>/dev/null
-    
-    # Compress
-    tar -czf "$archive" -C "$tmp_dir" .
-    rm -rf "$tmp_dir"
-    
-    log_success "Backup created: $archive"
-    [[ "$INTERACTIVE" == "true" ]] && wait_key
-    echo "$archive"
-}
-
-do_restore() {
-    local archive="$1"
-    if [[ ! -f "$archive" ]]; then
-        log_error "Backup file not found: $archive"
-        return 1
-    fi
-    
-    ui_confirm_danger "RESTORE SYSTEM STATE (This will overwrite current config)" || return 1
-    
-    log_step "Stopping WireGuard..."
-    wg-quick down wg0 2>/dev/null || true
-    
-    log_step "Extracting backup..."
-    local tmp_dir=$(mktemp -d)
-    tar -xzf "$archive" -C "$tmp_dir"
-    
-    # Atomic Move
-    log_step "Applying configurations..."
-    mkdir -p "/var/lib/samnet-wg"
-    mv "$tmp_dir/samnet.db" "$DB_PATH" 2>/dev/null
-    mv "$tmp_dir/master.key" "/var/lib/samnet-wg/master.key" 2>/dev/null
-    cp "$tmp_dir/wg0.conf" "$WG_CONF" 2>/dev/null
-    cp "$tmp_dir/privatekey" /etc/wireguard/privatekey 2>/dev/null
-    cp "$tmp_dir/publickey" /etc/wireguard/publickey 2>/dev/null
-    
-    # Restore clients
-    mkdir -p "$INSTALL_DIR/clients"
-    cp "$tmp_dir/clients/"*.conf "$INSTALL_DIR/clients/" 2>/dev/null
-    
-    rm -rf "$tmp_dir"
-    
-    log_step "Starting WireGuard..."
-    wg-quick up wg0 2>/dev/null || log_warn "Failed to start WireGuard. Check config manualy."
-    
-    log_success "Restore complete. System state has been reverted."
-    wait_key
-}
-
-screen_maintenance() {
-    while true; do
-        ui_draw_header_mini "Maintenance & Migration"
-        
-        draw_box "Migration Tools" \
-            "Backup allows you to move SamNet to a new server." \
-            "Restore allows you to revert to a previous state."
-            
-        printf "\n"
-        menu_option "1" "Create Backup" "Save current system state"
-        menu_option "2" "Restore Backup" "Apply a backup archive"
-        menu_option "3" "Export Diag" "Generate support telemetry"
-        printf "\n"
-        menu_option "B" "Back" ""
-        
-        ui_draw_footer "[1-3] Select  [B] Back"
-        
-        local key=$(read_key)
-        case "$key" in
-            1) do_backup ;;
-            2) 
-                ui_clear
-                ui_draw_header_mini "Restore System"
-                local files=(/root/samnet-backups/*.tar.gz)
-                if [[ ! -e "${files[0]}" ]]; then
-                    log_error "No backups found in /root/samnet-backups/"
-                    wait_key
-                else
-                    log_info "Recent Backups:"
-                    local i=1
-                    for f in "${files[@]}"; do
-                        printf "  [%d] %s\n" "$i" "$(basename "$f")"
-                        ((i++))
-                    done
-                    local choice=$(ui_prompt "Select backup ID (or path)")
-                    if [[ "$choice" =~ ^[0-9]+$ ]] && [[ -n "${files[$((choice-1))]}" ]]; then
-                        do_restore "${files[$((choice-1))]}"
-                    elif [[ -f "$choice" ]]; then
-                        do_restore "$choice"
-                    fi
-                fi
-                ;;
-            3) log_info "Diagnostic bundle generation not yet implemented."; wait_key ;;
-            b|B|$'\x1b') return ;;
-        esac
-    done
-}
-
 # ══════════════════════════════════════════════════════════════════════════════
-# 5. SYSTEM INFO HELPERS
+# 4.2 PEER ENGINE
 # ══════════════════════════════════════════════════════════════════════════════
+# Every change to a peer goes through these functions. They keep four places in
+# step: the database, the client file, wg0.conf and the live interface.
+# The API uses the same lock file and the same rules (services/api/internal/wgconf).
 
-get_hostname() { hostname 2>/dev/null || echo "unknown"; }
+readonly WG_LOCK="/etc/wireguard/.samnet.lock"
+readonly CLIENT_DIR="$INSTALL_DIR/clients"
+readonly FW_UP_SCRIPT="/etc/samnet/firewall.sh"
+PEER_ERR=""   # why the last peer_* call failed
+PEER_IP=""    # address given by the last peer_add_core
 
-get_os_info() {
-    [[ -f /etc/os-release ]] && source /etc/os-release && echo "${PRETTY_NAME:-${NAME:-Linux}}" || echo "Linux"
-}
+log_debug() { [[ "${SAMNET_DEBUG:-false}" == "true" ]] && printf "    [debug] %s\n" "$1" >&2; return 0; }
 
-get_compose_cmd() {
-    if docker compose version &>/dev/null; then
-        echo "docker compose"
-    elif command -v docker-compose &>/dev/null; then
-        echo "docker-compose"
-    else
-        return 1
-    fi
-}
-
-get_kernel() { uname -r 2>/dev/null || echo "unknown"; }
-
-get_wg_status() {
-    systemctl is-active --quiet wg-quick@wg0 2>/dev/null && echo "ONLINE" || echo "OFFLINE"
-}
-
-get_wg_interface_info() {
-    if command -v wg &>/dev/null && wg show wg0 &>/dev/null; then
-        local port=$(wg show wg0 listen-port 2>/dev/null || echo "51820")
-        local peers=$(wg show wg0 peers 2>/dev/null | wc -l)
-        echo "Port: $port | Peers: $peers"
-    else
-        echo "Not configured"
-    fi
-}
-
-get_firewall_backend() {
-    command -v nft &>/dev/null && nft list ruleset &>/dev/null && echo "nftables" || echo "unknown"
-}
-
-get_cpu_usage() { top -bn1 2>/dev/null | grep "Cpu(s)" | awk '{print $2}' | cut -d'%' -f1 || echo "N/A"; }
-get_mem_usage() { free 2>/dev/null | awk '/Mem:/ {printf "%.0f%%", $3/$2 * 100}' || echo "N/A"; }
-get_disk_usage() { df -h / 2>/dev/null | awk 'NR==2 {print $5}' || echo "N/A"; }
-
-# ══════════════════════════════════════════════════════════════════════════════
-# 5.5 AUTO-UPDATE SYSTEM
-# ══════════════════════════════════════════════════════════════════════════════
-
-get_remote_version() {
-    # Fetch just the version line from remote script (timeout 10s)
-    # Streams through grep to avoid loading entire file into memory
-    curl -sSL --max-time 10 "$REMOTE_VERSION_URL" 2>/dev/null | \
-        grep -m1 'readonly SAMNET_VERSION=' | cut -d'"' -f2
-}
-
-version_compare() {
-    # Returns: 0 if $1 > $2, 1 if equal, 2 if $1 < $2
-    # Handles versions like 1.0.4, 1.0.4-beta, 1.2.3.4
-    local v1="$1" v2="$2"
-    
-    # Strip any suffix after hyphen for comparison (e.g., 1.0.4-beta -> 1.0.4)
-    v1="${v1%%-*}"
-    v2="${v2%%-*}"
-    
-    [[ "$v1" == "$v2" ]] && return 1
-    
-    local IFS=.
-    local i v1_arr=($v1) v2_arr=($v2)
-    
-    for ((i=0; i<${#v1_arr[@]}; i++)); do
-        # Extract only numeric part from each component
-        local n1="${v1_arr[i]%%[^0-9]*}"
-        local n2="${v2_arr[i]%%[^0-9]*}"
-        [[ -z "$n1" ]] && n1=0
-        [[ -z "$n2" ]] && n2=0
-        
-        [[ -z "${v2_arr[i]:-}" ]] && return 0
-        ((10#$n1 > 10#$n2)) && return 0
-        ((10#$n1 < 10#$n2)) && return 2
-    done
-    
-    [[ ${#v1_arr[@]} -lt ${#v2_arr[@]} ]] && return 2
-    return 1
-}
-
-do_update() {
-    ui_clear
-    ui_draw_header_mini "System Update"
-    
-    log_info "Checking for updates..."
-    
-    # Cleanup trap for interrupted updates
-    trap 'rm -f "$INSTALL_DIR/samnet.sh.new" 2>/dev/null' RETURN
-    
-    # Check internet connectivity
-    if ! curl -s --max-time 5 https://github.com &>/dev/null; then
-        log_error "Cannot reach GitHub. Check your internet connection."
-        wait_key
-        return 1
-    fi
-    
-    local remote_version
-    remote_version=$(get_remote_version)
-    
-    if [[ -z "$remote_version" ]]; then
-        log_error "Failed to fetch remote version."
-        wait_key
-        return 1
-    fi
-    
-    echo ""
-    echo "  Current version: ${T_CYAN}v${SAMNET_VERSION}${T_RESET}"
-    echo "  Latest version:  ${T_GREEN}v${remote_version}${T_RESET}"
-    echo ""
-    
-    version_compare "$remote_version" "$SAMNET_VERSION"
-    local cmp=$?
-    
-    if [[ $cmp -eq 1 ]]; then
-        log_success "You are running the latest version!"
-        wait_key
-        return 0
-    elif [[ $cmp -eq 2 ]]; then
-        log_warn "Local version is newer than remote (dev build?)"
-        wait_key
-        return 0
-    fi
-    
-    # Update available
-    log_info "Update available: v${SAMNET_VERSION} → v${remote_version}"
-    echo ""
-    echo "  ${T_DIM}Your data will be preserved:${T_RESET}"
-    echo "  ${T_DIM}  ✓ WireGuard configs  ✓ Peers & clients${T_RESET}"
-    echo "  ${T_DIM}  ✓ Database settings  ✓ Firewall rules${T_RESET}"
-    echo ""
-    
-    if ! ui_confirm "Apply update now?"; then
-        log_info "Update cancelled."
-        wait_key
-        return 0
-    fi
-    
-    log_step "Creating backup..."
-    local backup_script="/tmp/samnet-backup-$(date +%s).sh"
-    cp "$INSTALL_DIR/samnet.sh" "$backup_script" 2>/dev/null || true
-    
-    log_step "Downloading update..."
-    
-    # Method 1: Git pull (preferred if .git exists)
-    if [[ -d "$INSTALL_DIR/.git" ]]; then
-        cd "$INSTALL_DIR"
-        if git fetch origin "$UPDATE_BRANCH" --quiet 2>/dev/null && \
-           git reset --hard "origin/$UPDATE_BRANCH" --quiet 2>/dev/null; then
-            log_success "Update downloaded via git!"
-        else
-            log_warn "Git update failed. Trying direct download..."
-            # Fall through to curl method
-            cd /
-        fi
-    fi
-    
-    # Method 2: Direct download (fallback)
-    if [[ ! -d "$INSTALL_DIR/.git" ]] || [[ "$(pwd)" == "/" ]]; then
-        # Ensure install directory exists
-        if [[ ! -d "$INSTALL_DIR" ]]; then
-            mkdir -p "$INSTALL_DIR" 2>/dev/null || {
-                log_error "Cannot create $INSTALL_DIR. Check permissions."
-                wait_key
-                return 1
-            }
-        fi
-        
-        if curl -sSL "$REMOTE_VERSION_URL" -o "$INSTALL_DIR/samnet.sh.new" 2>/dev/null; then
-            # Verify syntax before replacing
-            if bash -n "$INSTALL_DIR/samnet.sh.new" 2>/dev/null; then
-                if mv "$INSTALL_DIR/samnet.sh.new" "$INSTALL_DIR/samnet.sh" 2>/dev/null; then
-                    chmod +x "$INSTALL_DIR/samnet.sh" || true
-                    log_success "Update downloaded!"
-                else
-                    log_error "Failed to install update (permission denied?)."
-                    rm -f "$INSTALL_DIR/samnet.sh.new"
-                    [[ -f "$backup_script" ]] && cp "$backup_script" "$INSTALL_DIR/samnet.sh"
-                    wait_key
-                    return 1
-                fi
-            else
-                log_error "Downloaded script has syntax errors. Aborting."
-                rm -f "$INSTALL_DIR/samnet.sh.new"
-                [[ -f "$backup_script" ]] && cp "$backup_script" "$INSTALL_DIR/samnet.sh"
-                wait_key
-                return 1
-            fi
-        else
-            log_error "Download failed."
-            wait_key
-            return 1
-        fi
-    fi
-    
-    # Rebuild Docker containers if needed
-    log_step "Checking Docker containers..."
-    if docker ps --format '{{.Names}}' 2>/dev/null | grep -qE "samnet(-wg)?-api"; then
-        echo ""
-        if ui_confirm "Rebuild Docker containers with new code?"; then
-            log_info "Rebuilding containers (this may take a minute)..."
-            rebuild_docker 2>/dev/null || log_warn "Docker rebuild had issues. Check manually."
-        fi
-    fi
-    
-    log_success "Update complete!"
-    echo ""
-    echo "  ${T_GREEN}Updated to v${remote_version}${T_RESET}"
-    echo ""
-    echo "  ${T_DIM}Backup saved: $backup_script${T_RESET}"
-    echo "  ${T_DIM}(Delete after confirming update works)${T_RESET}"
-    echo ""
-    echo "  Restarting SamNet..."
-    sleep 2
-    
-    # Re-exec the new script
-    exec "$INSTALL_DIR/samnet.sh"
-}
-
-check_for_updates_silent() {
-    # Background check for updates (non-blocking)
-    # Called on TUI startup, shows notification if update available
-    local remote_version
-    remote_version=$(get_remote_version 2>/dev/null) || return 0
-    
-    [[ -z "$remote_version" ]] && return 0
-    
-    version_compare "$remote_version" "$SAMNET_VERSION"
-    if [[ $? -eq 0 ]]; then
-        echo "  ${T_YELLOW}●${T_RESET} Update        ${T_YELLOW}v${remote_version} available (run: samnet --update)${T_RESET}"
-        return 0
-    fi
-    return 1
-}
-
-# ══════════════════════════════════════════════════════════════════════════════
-# 6. CORE INFRASTRUCTURE ENGINE
-# ══════════════════════════════════════════════════════════════════════════════
-
-ensure_dependencies() {
-    local web_ui_enabled="${1:-false}"
-    local missing=()
-    
-    # Core dependencies (always required)
-    for cmd in sqlite3 curl wg qrencode nft crontab xxd openssl; do
-        command -v $cmd &>/dev/null || missing+=($cmd)
-    done
-    
-    # Docker dependencies (only for Web UI)
-    if [[ "$web_ui_enabled" == "true" ]]; then
-        for cmd in docker; do
-            command -v $cmd &>/dev/null || missing+=($cmd)
-        done
-        if ! docker compose version &>/dev/null && ! command -v docker-compose &>/dev/null; then
-             missing+=("docker-compose-plugin")
-        fi
-    fi
-    
-    if [[ ${#missing[@]} -gt 0 ]]; then
-        log_warn "Missing: ${missing[*]}"
-        log_info "Installing..."
-        
-        if [[ -f /etc/os-release ]]; then
-            source /etc/os-release
-            if [[ "$ID" =~ ^(debian|ubuntu|raspbian)$ ]]; then
-                # Check connectivity before updating app lists
-                if ping -c 1 -W 1 8.8.8.8 &>/dev/null || curl -s --connect-timeout 2 https://1.1.1.1 >/dev/null; then
-                     log_info "Updating package lists..."
-                     if ! timeout 20s apt-get update -qq; then
-                          log_warn "Package update timed out or failed. Continuing..."
-                     fi
-                else
-                     log_warn "No internet connection. Skipping package list update."
-                     # If we are missing packages and offline, we must fail
-                     if [[ ${#pkgs_to_install[@]} -gt 0 ]]; then
-                         # Check if we can proceed anyway (maybe apt cache is good enough?)
-                         # Try simulating install
-                         if ! apt-get -s install "${pkgs_to_install[@]}" &>/dev/null; then
-                             exit_with_error "Missing dependencies: ${pkgs_to_install[*]} but system is offline. Connect to internet or install manually."
-                         fi
-                     fi
-                fi
-                
-                # Install core packages (xxd is usually in xxd or vim-common, openssl in openssl)
-    # API Backend (Headless) requires Docker always
-    local pkgs_to_install=()
-
-    # Check Core Packages
-    command -v sqlite3 &>/dev/null || pkgs_to_install+=("sqlite3")
-    command -v curl &>/dev/null || pkgs_to_install+=("curl")
-    command -v wg &>/dev/null || pkgs_to_install+=("wireguard")
-    command -v qrencode &>/dev/null || pkgs_to_install+=("qrencode")
-    command -v nft &>/dev/null || pkgs_to_install+=("nftables")
-    command -v crontab &>/dev/null || pkgs_to_install+=("cron")
-    command -v xxd &>/dev/null || pkgs_to_install+=("xxd")
-    command -v openssl &>/dev/null || pkgs_to_install+=("openssl")
-    command -v inotifywait &>/dev/null || pkgs_to_install+=("inotify-tools")
-    
-    # Check Docker (Only install if completely missing)
-    if ! command -v docker &>/dev/null; then
-        # Check if we should try plugin or legacy based on what's available in repo
-        # For now, just add the standard set if docker is missing
-        pkgs_to_install+=("docker.io" "docker-compose-plugin")
-    fi
-
-    if [[ ${#pkgs_to_install[@]} -gt 0 ]]; then
-        log_info "Installing missing packages: ${pkgs_to_install[*]}"
-        
-        # Try primary install
-        if ! apt-get install -y "${pkgs_to_install[@]}"; then
-             # If failed and docker was requested, retry with legacy docker-compose if plugin failed
-             if [[ " ${pkgs_to_install[*]} " =~ " docker-compose-plugin " ]]; then
-                 log_warn "Installation failed, retrying with legacy docker-compose..."
-                 # Replace plugin with legacy in the array (simple approximate fix for bash array)
-                 local legacy_pkgs=(${pkgs_to_install[@]/docker-compose-plugin/docker-compose})
-                 if ! apt-get install -y "${legacy_pkgs[@]}"; then
-                     exit_with_error "Failed to install dependencies."
-                 fi
-             else
-                 exit_with_error "Failed to install dependencies."
-             fi
-        fi
-    else
-        log_success "All dependencies already installed."
-    fi
-                
-    log_success "Dependencies installed"
-    
-    systemctl is-active --quiet docker || systemctl enable --now docker
-            else
-                exit_with_error "Unsupported OS: $ID"
-            fi
-        else
-            exit_with_error "Cannot detect OS"
-        fi
-    fi
-}
-
-# Decrypts a Web UI encrypted private key using the system master key
-decrypt_peer_key() {
-    local encoded="$1"
-    local master_key_path="/var/lib/samnet-wg/master.key"
-    
-    if [[ ! -f "$master_key_path" ]]; then 
-         log_debug "Master key missing at $master_key_path"
-         return 1
-    fi
-    
-    # Verify master key length (must be 32 bytes)
-    local key_size=$(stat -c%s "$master_key_path" 2>/dev/null || echo 0)
-    if [[ "$key_size" -ne 32 ]]; then
-        log_debug "Master key invalid size: $key_size bytes (expected 32)"
-        return 1
-    fi
-
-    # PRIORITY 1: Use running API container (Guarantees crypto compatibility)
-    if docker ps -q --filter "name=samnet-wg-api" | grep -q . || docker ps -q --filter "name=samnet-api" | grep -q .; then
-        local api_container=$(docker ps --format '{{.Names}}' | grep -E "^samnet(-wg)?-api$" | head -1)
-        local api_result
-        if api_result=$(docker exec "$api_container" /app/api -decrypt "$encoded" 2>/dev/null); then
-            if [[ -n "$api_result" ]]; then
-                 echo "$api_result"
-                 return 0
-            fi
-        fi
-        log_debug "Container decryption failed, falling back to local..."
-    fi
-
-    if ! command -v openssl &>/dev/null || ! command -v xxd &>/dev/null; then
-        log_debug "Missing required tools: openssl or xxd"
-        return 1
-    fi
-    
-    # 1. Get Master Key in Hex (strip newlines/spaces)
-    local key_hex=$(xxd -p -c 256 "$master_key_path" | tr -d '[:space:]')
-    
-    # 2. Decode Base64 to temp file
-    local tmp_bin=$(mktemp)
-    local tmp_iv=$(mktemp)
-    local tmp_tag=$(mktemp)
-    local tmp_cipher=$(mktemp)
-    
-    if ! echo "$encoded" | base64 -d > "$tmp_bin" 2>/dev/null; then
-        rm -f "$tmp_bin" "$tmp_iv" "$tmp_tag" "$tmp_cipher"
-        return 1
-    fi
-    
-    # 3. Parse Struct: IV (12) | Ciphertext (N) | Tag (16)
-    local total_size=$(stat -c%s "$tmp_bin")
-    if [[ $total_size -lt 28 ]]; then
-        rm -f "$tmp_bin" "$tmp_iv" "$tmp_tag" "$tmp_cipher"
-        return 1
-    fi
-    
-    local cipher_size=$((total_size - 28))
-    
-    # Extract IV (12 bytes)
-    dd if="$tmp_bin" bs=1 count=12 of="$tmp_iv" 2>/dev/null
-    
-    # Extract Tag (Last 16 bytes)
-    tail -c 16 "$tmp_bin" > "$tmp_tag"
-    
-    # Extract Ciphertext (Middle)
-    dd if="$tmp_bin" bs=1 skip=12 count="$cipher_size" of="$tmp_cipher" 2>/dev/null
-    
-    # 4. Decrypt using OpenSSL
-    local iv_hex=$(xxd -p -c 256 "$tmp_iv" | tr -d '[:space:]')
-    local tag_hex=$(xxd -p -c 256 "$tmp_tag" | tr -d '[:space:]')
-    
-    # OpenSSL output to stdout
-    # Note: openssl enc -aes-256-gcm works on OpenSSL 1.1.1+
-    local result
-    result=$(openssl enc -d -aes-256-gcm -K "$key_hex" -iv "$iv_hex" -in "$tmp_cipher" -tag "$tag_hex" 2>/dev/null)
-    local exit_code=$?
-    
-    # Cleanup
-    rm -f "$tmp_bin" "$tmp_iv" "$tmp_tag" "$tmp_cipher"
-    
-    if [[ $exit_code -eq 0 ]] && [[ -n "$result" ]]; then
-        echo "$result"
-        return 0
-    else
-        log_debug "OpenSSL decryption failed for peer (exit code: $exit_code)"
-        return 1
-    fi
-}
-
-encrypt_peer_key() {
-    local plaintext="$1"
-    
-    # Use running API container (Guarantees crypto compatibility)
-    # The API is always deployed, so this should always succeed
-    if docker ps -q --filter "name=samnet-wg-api" | grep -q . || docker ps -q --filter "name=samnet-api" | grep -q .; then
-        local api_container=$(docker ps --format '{{.Names}}' | grep -E "^samnet(-wg)?-api$" | head -1)
-        local api_result
-        if api_result=$(docker exec "$api_container" /app/api -encrypt "$plaintext" 2>/dev/null); then
-            # Valid encrypted key should be significantly longer than 44 chars (nonce+tag)
-            if [[ -n "$api_result" && ${#api_result} -gt 60 ]]; then
-                 echo "$api_result"
-                 return 0
-            fi
-        fi
-        log_debug "Container encryption failed for '$api_container'"
-    fi
-    
-    # SECURITY: Never fall back to plaintext or unreliable local encryption
-    # The API container should always be running after install
-    log_error "Encryption failed: API container not available. Start with: docker start samnet-wg-api"
-    return 1
-}
-
-
-
-# Install rollback function for transactional safety
-rollback_install() {
-    local stage="${1:-unknown}"
-    log_error "Installation failed at stage: $stage. Rolling back..."
-    
-    case "$stage" in
-        "wireguard")
-            systemctl stop wg-quick@wg0 2>/dev/null || true
-            rm -f /etc/wireguard/wg0.conf
-            ;;
-        "firewall")
-            [[ -f /tmp/nftables.backup.$$ ]] && nft -f "/tmp/nftables.backup.$$" 2>/dev/null
-            ;;
-        "docker")
-            local compose_cmd=$(get_compose_cmd || echo "docker-compose")
-            $compose_cmd -f "$INSTALL_DIR/services/docker-compose.yml" down 2>/dev/null || true
-            ;;
-    esac
-    
-    log_warn "Partial rollback complete. Review system state."
-    exit 1
-}
-
-# Check if firewall rules need to be updated (idempotency)
-firewall_rules_match() {
-    local new_rules="$1"
-    local current=$(nft list ruleset 2>/dev/null | md5sum | awk '{print $1}')
-    local proposed=$(echo "$new_rules" | md5sum | awk '{print $1}')
-    [[ "$current" == "$proposed" ]]
-}
-
-gen_server_keys() {
+# Run a command while holding the lock shared with the API. Safe to nest.
+with_lock() {
+    if [[ "${SAMNET_LOCKED:-}" == "1" ]]; then "$@"; return; fi
+    local fd rc
     mkdir -p /etc/wireguard && chmod 700 /etc/wireguard
-    if [[ ! -f /etc/wireguard/privatekey ]]; then
-        umask 077
-        wg genkey | tee /etc/wireguard/privatekey | wg pubkey > /etc/wireguard/publickey
-        log_success "Server keys generated"
+    if ! exec {fd}>>"$WG_LOCK"; then PEER_ERR="Cannot open $WG_LOCK"; return 1; fi
+    if ! flock -x -w 20 "$fd"; then
+        exec {fd}>&-
+        PEER_ERR="Another SamNet operation is still running. Try again."
+        return 1
     fi
+    SAMNET_LOCKED=1
+    "$@"; rc=$?
+    SAMNET_LOCKED=""
+    exec {fd}>&-
+    return $rc
 }
 
-write_wg_conf() {
-    local privkey=$(cat /etc/wireguard/privatekey)
-    local port=$(db_get_config "listen_port")
-    local subnet=$(db_get_config "subnet_cidr")
-    
-    # Calculate Server IP: 10.100.0.0/24 -> 10.100.0.1/24
-    local base_ip="${subnet%/*}"
-    local mask="${subnet#*/}"
-    local prefix="${base_ip%.*}"
-    local addr="${prefix}.1/${mask}"
-    
-    local mtu=$(db_get_config "mtu")
-    # 1380 is safer than 1420 for most ISPs (accounts for PPPoE, tunnels, etc.)
-    [[ -z "$mtu" ]] && mtu="1380"
-    
-    local tmp_conf=$(mktemp)
-    cat > "$tmp_conf" <<EOF
+# ─── Small parsers ────────────────────────────────────────────────────────────
+
+# conf_get FILE KEY: first value of KEY. Keeps the '=' at the end of base64 keys.
+conf_get() {
+    [[ -f "$1" ]] || return 1
+    awk -v k="$2" '
+        { l = $0; sub(/#.*/, "", l); p = index(l, "="); if (!p) next
+          n = substr(l, 1, p - 1); gsub(/[ \t]/, "", n)
+          if (tolower(n) == tolower(k)) { v = substr(l, p + 1); gsub(/^[ \t]+|[ \t\r]+$/, "", v); print v; exit } }' "$1"
+}
+
+# conf_ipv4 FILE: first IPv4 address on any Address line, without the mask.
+conf_ipv4() {
+    [[ -f "$1" ]] || return 1
+    awk '{ l = $0; sub(/#.*/, "", l) }
+        tolower(l) ~ /^[ \t]*address[ \t]*=/ {
+            sub(/^[^=]*=/, "", l); gsub(/[ \t\r]/, "", l); n = split(l, a, ",")
+            for (i = 1; i <= n; i++) { sub(/\/.*/, "", a[i]); if (a[i] ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) { print a[i]; exit } } }' "$1"
+}
+
+# valid_ipv4 ADDR: four numbers 0-255 without leading zeros.
+valid_ipv4() {
+    local o='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
+    [[ "$1" =~ ^$o\.$o\.$o\.$o$ ]]
+}
+
+valid_cidr() {
+    local ip="${1%/*}" bits="${1#*/}"
+    [[ "$1" == */* ]] && valid_ipv4 "$ip" && [[ "$bits" =~ ^[0-9]{1,2}$ ]] && (( 10#$bits >= 16 && 10#$bits <= 30 ))
+}
+
+valid_peer_name() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$ ]]; }
+
+# subnet_network CIDR: 10.9.8.20/28 -> 10.9.8.16/28
+subnet_network() {
+    valid_cidr "$1" || return 1
+    local bits=$((10#${1#*/}))
+    echo "$(int2ip $(( $(ip2int "${1%/*}") & (0xFFFFFFFF << (32 - bits)) & 0xFFFFFFFF )))/$bits"
+}
+
+# subnet_server_ip CIDR: first usable address of the subnet.
+subnet_server_ip() {
+    local net; net=$(subnet_network "$1") || return 1
+    int2ip $(( $(ip2int "${net%/*}") + 1 ))
+}
+
+get_subnet_cidr() { known_subnet_cidr || echo "10.100.0.0/24"; }
+
+# The subnet from the database or wg0.conf. Fails when neither has a usable one.
+known_subnet_cidr() {
+    subnet_network "$(db_get_config "subnet_cidr" 2>/dev/null)" && return 0
+    local a
+    while read -r a; do subnet_network "$a" && return 0; done < <(conf_addresses "$WG_CONF")
+    return 1
+}
+
+# conf_addresses FILE: every address of the Address lines, one per line, with mask.
+conf_addresses() {
+    [[ -f "$1" ]] || return 0
+    awk '{ sub(/#.*/, "") }
+        tolower($0) ~ /^[ \t]*address[ \t]*=/ {
+            sub(/^[^=]*=/, ""); gsub(/[ \t\r]/, ""); n = split($0, a, ",")
+            for (i = 1; i <= n; i++) if (a[i] != "") print a[i] }' "$1"
+}
+
+# valid_port N: 1-65535 without leading zeros
+valid_port() { [[ "$1" =~ ^[1-9][0-9]{0,4}$ ]] && (( $1 <= 65535 )); }
+
+get_listen_port() {
+    local port
+    for port in "$(db_get_config "listen_port" 2>/dev/null)" "$(conf_get "$WG_CONF" ListenPort)" 51820; do
+        valid_port "$port" && { echo "$port"; return 0; }
+    done
+}
+
+server_public_key() {
+    local pub
+    if [[ -s /etc/wireguard/privatekey ]]; then
+        pub=$(wg pubkey < /etc/wireguard/privatekey 2>/dev/null)
+    else
+        pub=$(conf_get "$WG_CONF" PrivateKey | wg pubkey 2>/dev/null)
+    fi
+    [[ -n "$pub" ]] && echo "$pub"
+}
+
+# Address that clients dial. Fails when nothing usable is known.
+get_endpoint_host() {
+    local host; host=$(db_get_config "endpoint_hostname" 2>/dev/null)
+    [[ -z "$host" ]] && host=$(db_get_config "wan_ip" 2>/dev/null)
+    if [[ -z "$host" ]]; then
+        host=$(detect_public_ip) && [[ -n "$host" ]] && db_set_config "wan_ip" "$host"
+    fi
+    [[ -n "$host" ]] && echo "$host"
+}
+
+valid_endpoint_host() {
+    valid_ipv4 "$1" && return 0
+    [[ "$1" =~ ^[0-9.]+$ ]] && return 1
+    [[ "$1" =~ ^([A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,}$ ]]
+}
+
+wg_is_up() { command -v wg &>/dev/null && wg show wg0 &>/dev/null; }
+
+# client_files_remove NAME [all]: marker files, and with "all" the config too.
+client_files_remove() {
+    local base="${CLIENT_DIR:?}/${1:?}.conf"
+    rm -f "${base:?}.disabled" "${base:?}.expiry" "${base:?}.limit"
+    if [[ "${2:-}" == "all" ]]; then rm -f "${base:?}"; fi
+}
+
+# ─── wg0.conf editing ─────────────────────────────────────────────────────────
+# Blocks are matched by exact public key. Everything else stays as it is.
+
+# Replace wg0.conf with stdin, atomically. Refuses a file without an interface.
+wg_conf_commit() {
+    local tmp
+    if tmp=$(mktemp /etc/wireguard/.wg0.XXXXXX) && chmod 600 "$tmp" && cat > "$tmp" &&
+       [[ -n "$(conf_get "$tmp" PrivateKey)" ]] && mv -f "$tmp" "$WG_CONF"; then return 0; fi
+    [[ -z "$tmp" ]] || rm -f "${tmp:?}"
+    return 1 # callers set PEER_ERR: in a pipe this runs in a subshell
+}
+
+# wg_conf_block PUB [FILE]: the [Peer] block with this key, without blank lines around it.
+wg_conf_block() {
+    [[ -f "${2:-$WG_CONF}" ]] || return 0
+    awk -v pk="$1" '
+        function flush(   i) {
+            if (hit && !done) { while (n && b[n] ~ /^[ \t\r]*$/) n--; for (i = 1; i <= n; i++) print b[i]; done = 1 }
+            n = 0; hit = 0
+        }
+        /^[ \t]*\[/ { flush() }
+        { b[++n] = $0; l = $0; sub(/^[ \t]+/, "", l)
+          if (tolower(l) ~ /^publickey[ \t]*=/) { sub(/^[^=]*=[ \t]*/, "", l); sub(/[ \t\r]+$/, "", l); if (l == pk) hit = 1 } }
+        END { flush() }' "${2:-$WG_CONF}"
+}
+
+# Put wg0.conf back after a later step failed.
+wg_conf_restore() { printf '%s\n' "$1" | wg_conf_commit; }
+
+# wg_conf_edit remove PUB | rename PUB NAME | rekey PUB NEWPUB
+wg_conf_edit() {
+    [[ -f "$WG_CONF" ]] || return 0
+    local out
+    out=$(awk -v op="$1" -v pk="$2" -v arg="${3:-}" '
+        function flush(   i, named) {
+            if (n && hit && op == "remove") { n = 0; hit = 0; return }
+            for (i = 1; i <= n; i++) {
+                if (hit && op == "rename" && !named && b[i] ~ /^[ \t]*#/) { b[i] = "# " arg; named = 1 }
+                if (hit && op == "rename" && !named && i == keyline) { print "# " arg; named = 1 }
+                if (hit && op == "rekey" && i == keyline) b[i] = "PublicKey = " arg
+                print b[i]
+            }
+            n = 0; hit = 0; keyline = 0
+        }
+        /^[ \t]*\[/ { flush() }
+        {
+            b[++n] = $0; l = $0; sub(/^[ \t]+/, "", l)
+            if (tolower(l) ~ /^publickey[ \t]*=/) {
+                sub(/^[^=]*=[ \t]*/, "", l); sub(/[ \t\r]+$/, "", l)
+                if (l == pk) { hit = 1; keyline = n }
+            }
+        }
+        END { flush() }' "$WG_CONF") || return 1
+    printf '%s\n' "$out" | wg_conf_commit || { PEER_ERR="Could not save $WG_CONF"; return 1; }
+}
+
+wg_conf_add() {
+    local name="$1" pub="$2" ip="$3" block="${4:-}"
+    [[ -n "$block" ]] || block=$(printf '[Peer]\n# %s\nPublicKey = %s\nAllowedIPs = %s/32' "$name" "$pub" "${ip%%/*}")
+    wg_conf_edit remove "$pub" || return 1
+    { cat "$WG_CONF"; printf '\n%s\n' "$block"; } | wg_conf_commit || { PEER_ERR="Could not save $WG_CONF"; return 1; }
+}
+
+# Rebuild wg0.conf from the database.
+# Peers that are not in the database (added by hand) keep their block unchanged.
+write_wg_conf() { with_lock _write_wg_conf; }
+_write_wg_conf() {
+    local out
+    out=$(wg_conf_generate) || { PEER_ERR=$(wg_conf_generate 2>&1 >/dev/null); return 1; }
+    [[ -f "$WG_CONF" && "$out" == "$(cat "$WG_CONF")" ]] && return 0
+    printf '%s\n' "$out" | wg_conf_commit || { PEER_ERR="Could not save $WG_CONF"; return 1; }
+}
+
+# The peer blocks of wg0.conf are not what they should be: some are missing, cut off,
+# or belong to disabled peers.
+wg_conf_peers_differ() {
+    local new; new=$(wg_conf_generate 2>/dev/null) || return 1
+    ! cmp -s <(sed -n '/^[[:space:]]*\[[Pp]eer\]/,$p' <<< "$new" | grep .) <(sed -n '/^[[:space:]]*\[[Pp][Ee][Ee][Rr]\]/,$p' "$WG_CONF" | grep -v '^[[:space:]]*$')
+}
+
+# Prints the whole wg0.conf. Errors go to standard error.
+wg_conf_generate() {
+    local privkey port cidr addr mtu peers a
+    privkey=$(cat /etc/wireguard/privatekey 2>/dev/null)
+    [[ -z "$privkey" ]] && privkey=$(conf_get "$WG_CONF" PrivateKey)
+    [[ -z "$privkey" ]] && { echo "Server private key is missing" >&2; return 1; }
+    port=$(get_listen_port)
+    # 1380 is safer than 1420 for most ISPs (PPPoE, tunnels)
+    mtu=$(db_get_config "mtu" 2>/dev/null); mtu="${mtu:-1380}"
+
+    if [[ -f "$DB_PATH" ]] && ! peers=$(db_query "SELECT public_key, COALESCE(disabled,0), allowed_ips, name FROM peers ORDER BY id;"); then
+        echo "Database cannot be read" >&2; return 1
+    fi
+    # Guessing the subnet would cut off every existing peer.
+    if ! cidr=$(known_subnet_cidr); then
+        [[ -z "$peers" ]] || { echo "The subnet is not known, neither from the database nor from $WG_CONF" >&2; return 1; }
+        cidr=$(get_subnet_cidr)
+    fi
+    addr="$(subnet_server_ip "$cidr")/${cidr#*/}"
+    # Keep IPv6 addresses and routing options that were added by hand.
+    while read -r a; do [[ "$a" == *:* ]] && addr+=", $a"; done < <(conf_addresses "$WG_CONF")
+
+    cat <<CONF
 [Interface]
 Address = $addr
 ListenPort = $port
 PrivateKey = $privkey
 MTU = $mtu
 SaveConfig = false
-PostUp = nft -f /etc/samnet/samnet.nft; [[ -f /etc/samnet-ports.nft ]] && nft -f /etc/samnet-ports.nft || true
-PostDown = nft delete table inet samnet-filter 2>/dev/null; nft delete table ip samnet-nat 2>/dev/null; nft delete table ip6 samnet-nat6 2>/dev/null || true
-
-# Disable IPv6 for this interface specifically to avoid leaks
-# (Though OS-level disable is better, this is safe per-interface)
-# Table = off  <-- Optional if we wanted manual route control
-
-# Peers
-EOF
-    
-    # Fetch peers and force /32 for server-side routing
-    db_query "SELECT public_key, allowed_ips, name FROM peers WHERE disabled=0;" | while IFS='|' read -r pub ips name; do
-        [[ -z "$pub" ]] && continue
-        # Normalize: strip any existing mask and force /32
-        local safe_ip=$(echo "$ips" | cut -d/ -f1)
-        echo -e "\n[Peer]\n# $name\nPublicKey = $pub\nAllowedIPs = ${safe_ip}/32" >> "$tmp_conf"
+PostUp = $FW_UP_SCRIPT up || true
+PostDown = $FW_UP_SCRIPT down || true
+CONF
+    for a in Table FwMark; do
+        privkey=$(conf_get "$WG_CONF" "$a") && [[ -n "$privkey" ]] && echo "$a = $privkey"
     done
-    
-    chmod 600 "$tmp_conf"
-    
-    # Use flock (if available) to safely overwrite wg0.conf in-place (preserving inode)
-    # This ensures consistency with the API which also locks wg0.conf
-    if command -v flock &>/dev/null; then
-        (
-            flock -x 200
-            cat "$tmp_conf" > "$WG_CONF"
-        ) 200>>"$WG_CONF"
-    else
-        cat "$tmp_conf" > "$WG_CONF"
+    awk -F'|' -v conf="$WG_CONF" '
+        function wgkey(k) { return length(k) == 44 && k ~ /^[A-Za-z0-9+\/]+=$/ }
+        # A block that a crash cut off is dropped, or written again from the database.
+        function good(   i, a) {
+            if (!wgkey(key) || (psk != "" && !wgkey(psk))) return 0
+            if (!(key in ip)) {
+                n2 = split(ips, one, ",")
+                for (i = 1; i <= n2; i++) if (one[i] !~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/ && one[i] !~ /:/) return 0
+                return 1
+            }
+            if (wgkey(psk)) keep[key] = psk
+            a = ip[key]; sub(/\/.*/, "", a)
+            return index("," ips "/", "," a "/") > 0
+        }
+        function flush(   i) {
+            while (n && b[n] ~ /^[ \t\r]*$/) n--
+            if (n && peer && !(key in off) && good()) {
+                print ""
+                for (i = 1; i <= n; i++) print b[i]
+                seen[key] = 1
+            }
+            n = 0; peer = 0; key = psk = ips = ""
+        }
+        NF >= 4 { if ($2 == 1) off[$1] = 1; else { ord[++c] = $1; ip[$1] = $3; nm[$1] = $4 } }
+        END {
+            while ((getline line < conf) > 0) {
+                l = line; gsub(/^[ \t]+|[ \t\r]+$/, "", l)
+                if (l ~ /^\[/) { flush(); peer = (tolower(l) == "[peer]") }
+                b[++n] = line
+                v = l; sub(/^[^=]*=[ \t]*/, "", v)
+                if (tolower(l) ~ /^publickey[ \t]*=/) key = v
+                if (tolower(l) ~ /^presharedkey[ \t]*=/) psk = v
+                if (tolower(l) ~ /^allowedips[ \t]*=/) { gsub(/[ \t]/, "", v); ips = ips (ips == "" ? "" : ",") v }
+            }
+            flush()
+            for (i = 1; i <= c; i++) if (!(ord[i] in seen)) {
+                a = ip[ord[i]]; sub(/\/.*/, "", a)
+                if (a != "" && ord[i] != "") printf "\n[Peer]\n# %s\nPublicKey = %s\n%sAllowedIPs = %s/32\n", nm[ord[i]], ord[i], (ord[i] in keep) ? "PresharedKey = " keep[ord[i]] "\n" : "", a
+            }
+        }' <<< "$peers"
+}
+
+# Load wg0.conf into the running interface without dropping connected peers.
+wg_apply() { with_lock _wg_apply; }
+_wg_apply() {
+    wg_is_up || return 0
+    _usage_collect
+    wg syncconf wg0 <(wg-quick strip wg0 2>/dev/null) || { PEER_ERR="WireGuard rejected wg0.conf"; return 1; }
+}
+
+# ─── Usage counters ───────────────────────────────────────────────────────────
+# total_* = everything counted so far, including the current session.
+# rx_bytes/tx_bytes = last raw value read from the interface. WireGuard starts
+# again at 0 after a restart, so a smaller value means "new session".
+
+usage_collect() { with_lock _usage_collect; }
+_usage_collect() {
+    [[ -f "$DB_PATH" ]] && wg_is_up || return 0
+    local sql
+    sql=$(wg show wg0 transfer 2>/dev/null | awk '
+        $1 ~ /^[A-Za-z0-9+\/]+=$/ && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ {
+            printf "UPDATE peers SET total_rx_bytes=COALESCE(total_rx_bytes,0)+%s-CASE WHEN %s>=COALESCE(rx_bytes,0) THEN COALESCE(rx_bytes,0) ELSE 0 END, total_tx_bytes=COALESCE(total_tx_bytes,0)+%s-CASE WHEN %s>=COALESCE(tx_bytes,0) THEN COALESCE(tx_bytes,0) ELSE 0 END, rx_bytes=%s, tx_bytes=%s WHERE public_key=\x27%s\x27 AND (COALESCE(rx_bytes,0)<>%s OR COALESCE(tx_bytes,0)<>%s);\n", $2,$2,$3,$3,$2,$3,$1,$2,$3
+        }')
+    [[ -z "$sql" ]] || db_exec "BEGIN IMMEDIATE; $sql COMMIT;"
+}
+
+# Databases from v1.0.4 and older kept the current session outside total_*.
+db_migrate_usage() {
+    [[ "$(db_get_config usage_v2)" == "1" ]] && return 0
+    db_exec "BEGIN IMMEDIATE;
+        UPDATE peers SET total_rx_bytes=COALESCE(total_rx_bytes,0)+COALESCE(rx_bytes,0), total_tx_bytes=COALESCE(total_tx_bytes,0)+COALESCE(tx_bytes,0)
+        WHERE NOT EXISTS (SELECT 1 FROM system_config WHERE key='usage_v2');
+        INSERT OR IGNORE INTO system_config (key, value) VALUES ('usage_v2', '1'); COMMIT;"
+}
+
+# Set the used amount of a peer back to zero. Lifts a data-limit block.
+peer_usage_reset() { PEER_ERR=""; with_lock _peer_usage_reset "$1"; }
+_peer_usage_reset() {
+    local n; n=$(sanitize_input "$1")
+    _usage_collect
+    db_exec "UPDATE peers SET total_rx_bytes=0, total_tx_bytes=0 WHERE name='$n';" || { PEER_ERR="Database is busy"; return 1; }
+    _peer_lift_limit "$1"
+}
+
+# peer_set_limit NAME GB [total|monthly] (0 = no limit). Without a period it stays as it is.
+peer_set_limit() { PEER_ERR=""; with_lock _peer_set_limit "$1" "$2" "${3:-}"; }
+_peer_set_limit() {
+    local n; n=$(sanitize_input "$1")
+    if ! [[ "$2" =~ ^[0-9]{1,6}$ ]]; then PEER_ERR="Limit must be a whole number of GB (0-999999)"; return 1; fi
+    [[ "$3" =~ ^(total|monthly)?$ ]] || { PEER_ERR="The period must be total or monthly"; return 1; }
+    db_exec "UPDATE peers SET data_limit_gb=$((10#$2)), limit_period=COALESCE(NULLIF('$3',''),limit_period),
+        period_start=CASE WHEN '$3' IN ('',COALESCE(limit_period,'')) THEN period_start ELSE $(date +%s) END WHERE name='$n';" || { PEER_ERR="Database is busy"; return 1; }
+    _peer_lift_limit "$1"
+}
+
+# Start a new month for peers with a monthly limit, on the 1st (UTC, like the API).
+# The finished month is kept in historical_usage.
+_start_months() {
+    local due="limit_period='monthly' AND COALESCE(period_start,0) < CAST(strftime('%s','now','start of month') AS INTEGER)" name
+    [[ "$(db_query "SELECT COUNT(*) FROM peers WHERE $due;")" == 0 ]] || db_exec "BEGIN IMMEDIATE;
+        INSERT INTO historical_usage (peer_name, public_key, rx_bytes, tx_bytes) SELECT name, public_key, COALESCE(total_rx_bytes,0), COALESCE(total_tx_bytes,0)
+            FROM peers WHERE $due AND COALESCE(total_rx_bytes,0)+COALESCE(total_tx_bytes,0) > 0;
+        UPDATE peers SET total_rx_bytes=0, total_tx_bytes=0, period_start=CAST(strftime('%s','now') AS INTEGER) WHERE $due; COMMIT;" || return 1
+    while IFS= read -r name; do [[ -z "$name" ]] || _peer_lift_limit "$name"; done < <(db_query "SELECT name FROM peers WHERE disabled=1 AND disabled_reason='limit';")
+}
+
+# peer_set_expiry NAME EPOCH: when the peer is deleted, 0 = never.
+peer_set_expiry() { PEER_ERR=""; with_lock _peer_set_expiry "$1" "$2"; }
+_peer_set_expiry() {
+    local n now; n=$(sanitize_input "$1"); now=$(date +%s)
+    if ! [[ "$2" =~ ^[0-9]{1,12}$ ]] || (( 10#$2 != 0 && (10#$2 <= now || 10#$2 > now + 3650 * 86400) )); then
+        PEER_ERR="The expiry must be a time in the next 10 years, or never"; return 1
     fi
-    rm -f "$tmp_conf"
+    db_exec "UPDATE peers SET expires_at=NULLIF($((10#$2)),0) WHERE name='$n';" || { PEER_ERR="Database is busy"; return 1; }
+    rm -f "${CLIENT_DIR:?}/${1:?}.conf.expiry"
+    audit_log "PEER_EXPIRY" "$1" "$2"
+}
+
+# normalize_routes LIST: what a client sends through the tunnel. Prints nothing for
+# everything, else a comma list of networks and the word vpn (the VPN subnet).
+normalize_routes() {
+    local r out="" ip bits
+    for r in $(tr ',A-Z' ' a-z' <<< "$1"); do
+        if [[ "$r" != vpn ]]; then
+            ip="${r%%/*}"
+            if valid_ipv4 "$ip"; then
+                [[ "$r" == */* ]] || r="$r/32"; bits="${r#*/}"
+                [[ "$bits" =~ ^[0-9]{1,2}$ ]] && (( 10#$bits <= 32 )) || { PEER_ERR="'$r' is not a network"; return 1; }
+                bits=$((10#$bits)); [[ $bits -ne 0 ]] || return 0
+                r="$(int2ip $(( $(ip2int "$ip") & (0xFFFFFFFF << (32 - bits)) & 0xFFFFFFFF )))/$bits"
+            elif [[ "$ip" =~ ^[0-9a-f:]*:[0-9a-f:]*$ && "$ip" != *:::* && ( "$ip" == *::* || "$ip" =~ ^([0-9a-f]{1,4}:){7}[0-9a-f]{1,4}$ ) ]]; then
+                [[ "$r" == */* ]] || r="$r/128"
+                [[ "${r#*/}" =~ ^[0-9]{1,3}$ ]] && (( 10#${r#*/} <= 128 )) || { PEER_ERR="'$r' is not a network"; return 1; }
+            else
+                PEER_ERR="'$r' is not a network. Use the form 192.168.1.0/24, or the word vpn"; return 1
+            fi
+        fi
+        [[ ",$out," == *",$r,"* ]] || out+="${out:+,}$r"
+    done
+    echo "$out"
+}
+
+# client_routes LIST: the AllowedIPs value for a client config.
+client_routes() {
+    [[ -n "$1" ]] || { echo "0.0.0.0/0, ::/0"; return; }
+    local out=",$1,"; out="${out/,vpn,/,$(get_subnet_cidr),}"; out="${out#,}"; out="${out%,}"
+    echo "${out//,/, }"
+}
+
+# Write the routes into an existing client file. Everything else in it stays.
+_client_file_routes() {
+    local file="$CLIENT_DIR/$1.conf" want tmp; want=$(client_routes "$2")
+    [[ -f "$file" && "$(conf_get "$file" AllowedIPs)" != "$want" ]] || return 0
+    tmp=$(mktemp "$CLIENT_DIR/.new.XXXXXX") && chmod 600 "$tmp" &&
+        awk -v v="$want" 'tolower($0) ~ /^[ \t]*allowedips[ \t]*=/ { if (!d++) print "AllowedIPs = " v; next } { print }' "$file" > "$tmp" &&
+        mv -f "$tmp" "$file" && return 0
+    [[ -z "$tmp" ]] || rm -f "${tmp:?}"
+    PEER_ERR="Cannot write $file"; return 1
+}
+
+# peer_set_routes NAME LIST: the device needs the new config afterwards.
+peer_set_routes() { PEER_ERR=""; local r; r=$(normalize_routes "$2") || { normalize_routes "$2" >/dev/null; return 1; }; with_lock _peer_set_routes "$1" "$r"; }
+_peer_set_routes() {
+    local n old; n=$(sanitize_input "$1"); old=$(db_query "SELECT COALESCE(client_routes,'') FROM peers WHERE name='$n';")
+    db_exec "UPDATE peers SET client_routes=NULLIF('$2','') WHERE name='$n';" || { PEER_ERR="Database is busy"; return 1; }
+    if ! _client_file_routes "$1" "$2"; then db_exec "UPDATE peers SET client_routes=NULLIF('$old','') WHERE name='$n';"; return 1; fi
+    audit_log "PEER_ROUTES" "$1" "${2:-all}"
+}
+
+_peer_lift_limit() {
+    local n; n=$(sanitize_input "$1")
+    [[ "$(db_query "SELECT 1 FROM peers WHERE name='$n' AND disabled=1 AND disabled_reason='limit' AND (COALESCE(data_limit_gb,0)=0 OR COALESCE(total_rx_bytes,0)+COALESCE(total_tx_bytes,0) < data_limit_gb*1073741824);")" == "1" ]] || return 0
+    _peer_set_enabled "$1" 1
+}
+
+# ─── Peer operations ──────────────────────────────────────────────────────────
+
+peer_exists() {
+    local n; n=$(sanitize_input "$1")
+    [[ -f "$CLIENT_DIR/$1.conf" || -n "$(db_query "SELECT 1 FROM peers WHERE name='$n';" 2>/dev/null)" ]]
+}
+
+peer_pubkey() {
+    local n pub; n=$(sanitize_input "$1")
+    pub=$(db_query "SELECT public_key FROM peers WHERE name='$n';" 2>/dev/null)
+    [[ -z "$pub" ]] && pub=$(conf_get "$CLIENT_DIR/$1.conf" PrivateKey | wg pubkey 2>/dev/null)
+    [[ -n "$pub" ]] && echo "$pub"
+}
+
+# write_client_conf NAME PRIVKEY IP ENDPOINT_HOST
+write_client_conf() {
+    local name="$1" priv="$2" ip="${3%%/*}" host="$4" mtu dns srv tmp routes
+    routes=$(client_routes "$(db_query "SELECT client_routes FROM peers WHERE name='$(sanitize_input "$name")';" 2>/dev/null)")
+    mtu=$(db_get_config "mtu" 2>/dev/null); dns=$(db_get_config "dns_server" 2>/dev/null)
+    srv=$(server_public_key) || { PEER_ERR="Server public key is missing"; return 1; }
+    mkdir -p "$CLIENT_DIR" && chmod 700 "$CLIENT_DIR" || return 1
+    tmp=$(mktemp "$CLIENT_DIR/.new.XXXXXX") || { PEER_ERR="Cannot write to $CLIENT_DIR"; return 1; }
+    if ! cat > "$tmp" <<CONF || ! chmod 600 "$tmp" || ! mv -f "$tmp" "$CLIENT_DIR/$name.conf"
+[Interface]
+PrivateKey = $priv
+Address = $ip/32
+DNS = ${dns:-1.1.1.1, 8.8.8.8}
+MTU = ${mtu:-1380}
+
+[Peer]
+PublicKey = $srv
+AllowedIPs = $routes
+Endpoint = $host:$(get_listen_port)
+PersistentKeepalive = 25
+CONF
+    then rm -f "${tmp:?}"; PEER_ERR="Cannot write $CLIENT_DIR/$name.conf"; return 1; fi
+}
+
+# db_allocate_ip [REQUESTED]: print a free address, or REQUESTED if it is free.
+# REQUESTED: "5", ".5" or a full address. Call it inside with_lock and save the
+# peer before releasing the lock, or two creators can get the same address.
+db_allocate_ip() {
+    local req="${1:-}" cidr net bits server f
+    cidr=$(get_subnet_cidr); net="${cidr%/*}"; bits="${cidr#*/}"
+    server=$(subnet_server_ip "$cidr")
+    req="${req#.}"
+    if [[ "$req" =~ ^[0-9]{1,5}$ ]]; then req=$(int2ip $(( $(ip2int "$net") + 10#$req ))); fi
+    if [[ -n "$req" ]] && ! valid_ipv4 "$req"; then return 1; fi
+    {
+        echo "$server/32"
+        db_query "SELECT allowed_ips FROM peers;" 2>/dev/null
+        wg show wg0 allowed-ips 2>/dev/null | cut -f2-
+        awk 'tolower($0) ~ /^[ \t]*allowedips[ \t]*=/ { sub(/^[^=]*=/, ""); print }' "$WG_CONF" 2>/dev/null
+        for f in "$CLIENT_DIR"/*.conf; do [[ -e "$f" ]] && conf_ipv4 "$f"; done
+    } | tr ', \t' '\n\n\n' | awk -v net="$net" -v bits="$bits" -v req="$req" '
+        function num(s,  a) { split(s, a, "."); return ((a[1]*256+a[2])*256+a[3])*256+a[4] }
+        function str(n) { return int(n/16777216) "." int(n/65536)%256 "." int(n/256)%256 "." n%256 }
+        BEGIN { base = num(net); size = 2^(32-bits); last = base + size - 2 }
+        /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/ {
+            split($0, p, "/"); m = (p[2] == "" ? 32 : p[2]); w = 2^(32-m); s = num(p[1]); s -= s % w
+            # A route that covers the whole subnet (0.0.0.0/0) does not take single addresses.
+            if (w >= size) next
+            for (i = s; i < s + w; i++) if (i > base && i <= last) used[i] = 1
+        }
+        END {
+            if (req != "") { r = num(req); if (r > base && r <= last && !(r in used)) { print req; exit 0 } exit 1 }
+            for (i = base + 1; i <= last; i++) if (!(i in used)) { print str(i); exit 0 }
+            exit 1
+        }'
+}
+
+# peer_add_core NAME [REQUESTED_IP] [EXPIRES_EPOCH|0] [LIMIT_GB] [total|monthly] [ROUTES]
+peer_add_core() {
+    local host routes
+    PEER_ERR="" PEER_IP=""
+    valid_peer_name "$1" || { PEER_ERR="Invalid name. Use letters, numbers, - and _ (max 32)."; return 1; }
+    [[ "${5:-total}" =~ ^(total|monthly)$ ]] || { PEER_ERR="The period must be total or monthly"; return 1; }
+    routes=$(normalize_routes "${6:-}") || { normalize_routes "${6:-}" >/dev/null; return 1; }
+    # Looked up before the lock: it may need the network.
+    host=$(get_endpoint_host) || { PEER_ERR="The public address of this server is unknown"; return 1; }
+    with_lock _peer_add_core "$1" "${2:-}" "${3:-0}" "${4:-0}" "$host" "${5:-total}" "$routes"
+}
+_peer_add_core() {
+    local name="$1" req="$2" expires="$3" limit="$4" host="$5" period="$6" routes="$7" priv pub ip
+    [[ -f "$DB_PATH" ]] || { PEER_ERR="Database is missing"; return 1; }
+    [[ -f "$WG_CONF" ]] || { PEER_ERR="WireGuard is not configured yet. Run Install first."; return 1; }
+    peer_exists "$name" && { PEER_ERR="Peer '$name' already exists"; return 1; }
+    [[ "$expires" =~ ^[0-9]{1,12}$ && "$limit" =~ ^[0-9]{1,6}$ ]] || { PEER_ERR="Invalid expiry or limit"; return 1; }
+    if ! ip=$(db_allocate_ip "$req") || [[ -z "$ip" ]]; then
+        if [[ -n "$req" ]]; then PEER_ERR="Address '$req' is not free or not in $(get_subnet_cidr)"
+        else PEER_ERR="Subnet $(get_subnet_cidr) is full"; fi
+        return 1
+    fi
+    priv=$(wg genkey) && pub=$(wg pubkey <<< "$priv") || { PEER_ERR="Key generation failed"; return 1; }
+
+    # Leftovers of an older peer with this name must not affect the new one.
+    client_files_remove "$name"
+    # The API stores the encrypted private key later, from the client file.
+    if ! db_exec "INSERT INTO peers (name, public_key, encrypted_private_key, allowed_ips, disabled, data_limit_gb, expires_at, limit_period, period_start, client_routes)
+        VALUES ('$name', '$pub', '', '$ip/32', 0, $((10#$limit)), NULLIF($((10#$expires)),0), '$period', $(date +%s), NULLIF('$routes',''));"; then
+        PEER_ERR="Database error, peer not created"; return 1
+    fi
+    if ! write_client_conf "$name" "$priv" "$ip" "$host" || ! wg_conf_add "$name" "$pub" "$ip" || { wg_is_up && ! wg set wg0 peer "$pub" allowed-ips "$ip/32"; }; then
+        db_exec "DELETE FROM peers WHERE public_key='$pub';"
+        wg_conf_edit remove "$pub"; client_files_remove "$name" all
+        PEER_ERR="${PEER_ERR:-WireGuard refused the peer}"; return 1
+    fi
+    audit_log "PEER_CREATED" "$name"
+    PEER_IP="$ip"
+}
+
+# remove_peer_core NAME [silent]
+remove_peer_core() {
+    PEER_ERR=""
+    if with_lock _remove_peer_core "$1"; then
+        [[ "${2:-false}" == "true" ]] || log_success "Peer '$1' removed."
+        return 0
+    fi
+    [[ "${2:-false}" == "true" ]] || log_error "Peer '$1' was not removed: $PEER_ERR"
+    return 1
+}
+_remove_peer_core() {
+    local name="$1" n pub saved=""; n=$(sanitize_input "$1")
+    [[ -n "$name" && "$name" != */* ]] || { PEER_ERR="Invalid name"; return 1; }
+    peer_exists "$name" || { PEER_ERR="Peer '$name' not found"; return 1; }
+    pub=$(peer_pubkey "$name")
+    _usage_collect
+    if [[ -n "$pub" ]]; then
+        saved=$(cat "$WG_CONF" 2>/dev/null)
+        wg_conf_edit remove "$pub" || return 1
+    fi
+    if [[ -f "$DB_PATH" ]] && ! db_exec "PRAGMA foreign_keys=ON; BEGIN IMMEDIATE;
+        INSERT INTO historical_usage (peer_name, public_key, rx_bytes, tx_bytes) SELECT name, public_key, COALESCE(total_rx_bytes,0), COALESCE(total_tx_bytes,0) FROM peers WHERE name='$n';
+        DELETE FROM peers WHERE name='$n'; COMMIT;"; then
+        PEER_ERR="Database is busy"
+        [[ -z "$saved" ]] || wg_conf_restore "$saved"
+        return 1
+    fi
+    [[ -n "$pub" ]] && wg_is_up && wg set wg0 peer "$pub" remove 2>/dev/null
+    client_files_remove "$name" all
+    audit_log "PEER_DELETED" "$name"
+}
+
+# peer_set_enabled NAME 1|0 [REASON: manual|limit]
+peer_set_enabled() { PEER_ERR=""; with_lock _peer_set_enabled "$1" "$2" "${3:-manual}"; }
+_peer_set_enabled() {
+    local name="$1" on="$2" reason="${3:-manual}" n pub ip dis marker block saved; n=$(sanitize_input "$1")
+    IFS='|' read -r pub ip dis < <(db_query "SELECT public_key, allowed_ips, COALESCE(disabled,0) FROM peers WHERE name='$n';")
+    ip="${ip%%/*}"; marker="${CLIENT_DIR:?}/${name:?}.conf.disabled"
+    [[ -n "$pub" ]] && valid_ipv4 "$ip" || { PEER_ERR="Peer '$name' not found in the database"; return 1; }
+    [[ -f "$WG_CONF" ]] || { PEER_ERR="WireGuard is not configured yet. Run Install first."; return 1; }
+    saved=$(cat "$WG_CONF")
+    if [[ "$on" == "1" ]]; then
+        # Its counters start at 0 again, like the ones of a peer that was not on the interface.
+        [[ "$dis" != "1" ]] || ! wg_is_up || wg set wg0 peer "$pub" remove 2>/dev/null
+        # The marker holds the old block, so a preshared key or extra routes survive.
+        block=$(wg_conf_block "$pub"); [[ -n "$block" ]] || block=$(wg_conf_block "$pub" "$marker")
+        wg_conf_add "$name" "$pub" "$ip" "$block" && wg_conf_edit rename "$pub" "$name" || { wg_conf_restore "$saved"; return 1; }
+        if ! db_exec "UPDATE peers SET disabled=0, disabled_reason=NULL WHERE name='$n';"; then
+            PEER_ERR="Database is busy"; wg_conf_restore "$saved"; return 1
+        fi
+        rm -f "${marker:?}"
+        if wg_is_up && ! wg addconf wg0 <(wg_conf_block "$pub"); then PEER_ERR="WireGuard refused the peer"; return 1; fi
+        audit_log "PEER_ENABLED" "$name"
+    else
+        _usage_collect
+        block=$(wg_conf_block "$pub")
+        wg_conf_edit remove "$pub" || return 1
+        if ! db_exec "UPDATE peers SET disabled=1, disabled_reason='$reason', rx_bytes=0, tx_bytes=0 WHERE name='$n';"; then
+            PEER_ERR="Database is busy"; wg_conf_restore "$saved"; return 1
+        fi
+        peer_mark_disabled "$name" "$block"
+        wg_is_up && wg set wg0 peer "$pub" remove 2>/dev/null
+        audit_log "PEER_DISABLED" "$name"
+    fi
+    return 0
+}
+
+# peer_mark_disabled NAME [BLOCK]: an empty BLOCK keeps what an earlier call saved.
+peer_mark_disabled() {
+    local f="$CLIENT_DIR/$1.conf.disabled"
+    mkdir -p "$CLIENT_DIR"
+    ( umask 077; if [[ -n "${2:-}" ]]; then printf '%s\n' "$2" > "$f"; else touch "$f"; fi )
+}
+
+peer_rename_core() { PEER_ERR=""; with_lock _peer_rename_core "$1" "$2"; }
+_peer_rename_core() {
+    local old="$1" new="$2" o pub ext; o=$(sanitize_input "$1")
+    valid_peer_name "$new" || { PEER_ERR="Invalid name. Use letters, numbers, - and _ (max 32)."; return 1; }
+    [[ "$old" == "$new" ]] && return 0
+    peer_exists "$new" && { PEER_ERR="Peer '$new' already exists"; return 1; }
+    peer_exists "$old" || { PEER_ERR="Peer '$old' not found"; return 1; }
+    pub=$(peer_pubkey "$old")
+    if [[ -n "$pub" ]]; then wg_conf_edit rename "$pub" "$new" || return 1; fi
+    if ! db_exec "UPDATE peers SET name='$new' WHERE name='$o';"; then
+        PEER_ERR="Database is busy"
+        [[ -z "$pub" ]] || wg_conf_edit rename "$pub" "$old"
+        PEER_ERR="Database is busy"; return 1
+    fi
+    for ext in "" .disabled .expiry .limit; do
+        [[ -f "$CLIENT_DIR/$old.conf$ext" ]] && mv -f "$CLIENT_DIR/$old.conf$ext" "$CLIENT_DIR/$new.conf$ext"
+    done
+    audit_log "PEER_RENAMED" "$old" "$new"
+    return 0
+}
+
+# Give a peer new keys. Address, limits, expiry and other client settings stay.
+peer_rotate_core() {
+    local host; PEER_ERR=""
+    host=$(get_endpoint_host) || { PEER_ERR="The public address of this server is unknown"; return 1; }
+    with_lock _peer_rotate_core "$1" "$host"
+}
+_peer_rotate_core() {
+    local name="$1" host="$2" n old ip disabled priv pub srv file tmp="" saved; n=$(sanitize_input "$1")
+    IFS='|' read -r old ip disabled < <(db_query "SELECT public_key, allowed_ips, COALESCE(disabled,0) FROM peers WHERE name='$n';")
+    ip="${ip%%/*}"
+    [[ -n "$old" ]] && valid_ipv4 "$ip" || { PEER_ERR="Peer '$name' not found in the database"; return 1; }
+    [[ -f "$WG_CONF" ]] || { PEER_ERR="WireGuard is not configured yet. Run Install first."; return 1; }
+    priv=$(wg genkey) && pub=$(wg pubkey <<< "$priv") || { PEER_ERR="Key generation failed"; return 1; }
+    srv=$(server_public_key) || { PEER_ERR="Server public key is missing"; return 1; }
+    file="$CLIENT_DIR/$name.conf"
+
+    # The new client file is prepared first and put in place last.
+    if [[ -n "$(conf_get "$file" PrivateKey)" ]]; then
+        tmp=$(mktemp "$CLIENT_DIR/.new.XXXXXX") && chmod 600 "$tmp" &&
+            awk -v k="$priv" -v s="$srv" -v e="$host:$(get_listen_port)" '
+                tolower($0) ~ /^[ \t]*privatekey[ \t]*=/ { print "PrivateKey = " k; next }
+                tolower($0) ~ /^[ \t]*publickey[ \t]*=/ { print "PublicKey = " s; next }
+                tolower($0) ~ /^[ \t]*endpoint[ \t]*=/ { print "Endpoint = " e; next } { print }' "$file" > "$tmp" ||
+            { [[ -z "$tmp" ]] || rm -f "${tmp:?}"; PEER_ERR="Cannot write to $CLIENT_DIR"; return 1; }
+    fi
+    _usage_collect
+    saved=$(cat "$WG_CONF")
+    if ! wg_conf_edit rekey "$old" "$pub"; then [[ -z "$tmp" ]] || rm -f "${tmp:?}"; return 1; fi
+    if ! db_exec "UPDATE peers SET public_key='$pub', encrypted_private_key='', rx_bytes=0, tx_bytes=0 WHERE name='$n';"; then
+        PEER_ERR="Database is busy"; wg_conf_restore "$saved"
+        [[ -z "$tmp" ]] || rm -f "${tmp:?}"
+        return 1
+    fi
+    if ! if [[ -n "$tmp" ]]; then mv -f "$tmp" "$file"; else write_client_conf "$name" "$priv" "$ip" "$host"; fi; then
+        # Without the file nobody has the new key. The old one stays valid.
+        db_exec "UPDATE peers SET public_key='$old' WHERE name='$n';"
+        PEER_ERR="Cannot write $file"; wg_conf_restore "$saved"
+        return 1
+    fi
+    if [[ "$disabled" == "1" ]]; then
+        [[ ! -s "$file.disabled" ]] || sed -i "s|${old}|${pub}|" "$file.disabled"
+    elif wg_is_up; then
+        wg set wg0 peer "$old" remove 2>/dev/null
+        _wg_apply || return 1
+    fi
+    audit_log "PEER_KEYS_ROTATED" "$name"
+}
+
+# audit_log ACTION TARGET [DETAILS]: never blocks the operation itself.
+audit_log() {
+    db_exec "INSERT INTO audit_logs (action, target, details) VALUES ('$(sanitize_input "$1")', '$(sanitize_input "$2")', '$(sanitize_input "${3:-CLI}")');" || true
+}
+
+# ─── Listing ──────────────────────────────────────────────────────────────────
+
+# One line per peer: NAME|IP/MASK|DB or FILE|STATUS
+# STATUS: ONLINE (handshake in the last 3 minutes), IDLE, DISABLED, OVER LIMIT
+scan_peers() {
+    local mask now f n; mask=$(get_subnet_cidr); mask="${mask#*/}"; now=$(date +%s)
+    {
+        wg show wg0 latest-handshakes 2>/dev/null | awk '{ print "H|" $1 "|" $2 }'
+        db_query "SELECT 'D', name, allowed_ips, COALESCE(disabled,0), COALESCE(disabled_reason,''), public_key FROM peers;" 2>/dev/null
+        for f in "$CLIENT_DIR"/*.conf; do
+            [[ -e "$f" ]] || continue
+            n="${f##*/}"; echo "F|${n%.conf}|$f"
+        done
+    } | awk -F'|' -v now="$now" -v mask="$mask" '
+        $1 == "H" { hs[$2] = $3 }
+        $1 == "D" {
+            seen[$2] = 1; ip = $3; sub(/\/.*/, "", ip); st = "IDLE"
+            if ($4 == 1) st = ($5 == "limit") ? "OVER LIMIT" : "DISABLED"
+            else if (hs[$6] > 0 && now - hs[$6] < 180) st = "ONLINE"
+            print $2 "|" ip "/" mask "|DB|" st
+        }
+        $1 == "F" && !($2 in seen) {
+            ip = "Unknown"
+            while ((getline l < $3) > 0) if (tolower(l) ~ /^[ \t]*address[ \t]*=/) { sub(/^[^=]*=[ \t]*/, "", l); sub(/[\/,].*/, "", l); ip = l "/" mask; break }
+            close($3); print $2 "|" ip "|FILE|IDLE"
+        }' | sort -t'|' -k1,1
+}
+
+# ─── Reconcile ────────────────────────────────────────────────────────────────
+
+# Bring files, database, wg0.conf and the interface back in step.
+# Never deletes a client file or a peer because its counterpart is missing.
+reconcile_db_with_files() { with_lock _reconcile_db_with_files; }
+_reconcile_db_with_files() {
+    [[ -f "$DB_PATH" ]] || return 0
+    mkdir -p "$CLIENT_DIR"
+    db_migrate_usage
+    # Broken rows from old versions; they could never carry traffic.
+    db_exec "DELETE FROM peers WHERE allowed_ips LIKE '/%' OR allowed_ips LIKE '0.0.0.0%' OR public_key='';"
+
+    declare -A row=()
+    local name dis enc exp conf priv pub ip v host now block; now=$(date +%s)
+    while IFS='|' read -r name dis enc exp; do
+        [[ -n "$name" ]] && row["$name"]="$dis|$enc|$exp"
+    done < <(db_query "SELECT name, COALESCE(disabled,0), length(COALESCE(encrypted_private_key,''))>0, COALESCE(expires_at,'') FROM peers;")
+
+    # Client files that the database does not know (copied in by hand, or DB lost).
+    # An old file must not give access again, so they are enabled only if wg0.conf
+    # still has them, or if nothing else is left to rebuild the server from.
+    local lost=0
+    [[ ${#row[@]} -gt 0 ]] || grep -qi '^[[:space:]]*\[peer\]' "$WG_CONF" 2>/dev/null || lost=1
+    for conf in "$CLIENT_DIR"/*.conf; do
+        [[ -e "$conf" ]] || continue
+        name="${conf##*/}"; name="${name%.conf}"
+        [[ -n "${row[$name]:-}" ]] && continue
+        priv=$(conf_get "$conf" PrivateKey); ip=$(conf_ipv4 "$conf")
+        pub=$(wg pubkey <<< "$priv" 2>/dev/null)
+        if ! [[ "$name" =~ ^[A-Za-z0-9_-]+$ ]] || [[ -z "$pub" ]] || ! valid_ipv4 "$ip"; then
+            log_warn "Skipped $conf: not a usable IPv4 client config. The file was not changed."
+            continue
+        fi
+        dis=1; [[ $lost -eq 1 || -n "$(wg_conf_block "$pub")" ]] && [[ ! -f "$conf.disabled" ]] && dis=0
+        db_exec "INSERT OR IGNORE INTO peers (name, public_key, encrypted_private_key, allowed_ips, disabled) VALUES ('$name', '$pub', '', '$ip/32', $dis);"
+        row["$name"]="$dis|0|"
+    done
+
+    for name in "${!row[@]}"; do
+        IFS='|' read -r dis enc exp <<< "${row[$name]}"
+        conf="$CLIENT_DIR/$name.conf"
+        # Old versions wrote the expiry of temporary peers only to this file.
+        if [[ -z "$exp" && -f "$conf.expiry" ]]; then
+            v=$(head -c 20 "$conf.expiry" | tr -cd '0-9')
+            (( ${v:-0} > now + 60 )) && db_exec "UPDATE peers SET expires_at=$v WHERE name='$(sanitize_input "$name")' AND expires_at IS NULL;"
+        fi
+        if [[ "$dis" == "1" ]]; then
+            block=$(wg_conf_block "$(peer_pubkey "$name")")
+            [[ -z "$block" && -f "$conf.disabled" ]] || peer_mark_disabled "$name" "$block"
+        elif [[ -f "$conf.disabled" ]]; then
+            rm -f "${conf:?}.disabled"
+        fi
+        if [[ ! -f "$conf" && "$enc" == "1" ]]; then
+            # No network lookup here: the lock is held.
+            host=$(db_query "SELECT value FROM system_config WHERE key IN ('endpoint_hostname','wan_ip') AND value<>'' ORDER BY key LIMIT 1;")
+            if [[ -n "$host" ]] && priv=$(decrypt_peer_key "$(db_query "SELECT encrypted_private_key FROM peers WHERE name='$(sanitize_input "$name")';")"); then
+                write_client_conf "$name" "$priv" "$(db_query "SELECT allowed_ips FROM peers WHERE name='$(sanitize_input "$name")';")" "$host"
+            fi
+        fi
+    done
+
+    # Client files that name the VPN subnet follow a changed subnet.
+    while IFS='|' read -r name v; do [[ -z "$name" ]] || _client_file_routes "$name" "$v"; done < <(db_query "SELECT name, client_routes FROM peers WHERE ','||client_routes||',' LIKE '%,vpn,%';")
+
+    [[ -f "$WG_CONF" ]] || return 0
+    # Heals wg0.conf files that older versions or a crash damaged.
+    if wg_conf_peers_differ; then
+        cp -p "$WG_CONF" "$WG_CONF.bak" && _write_wg_conf && _wg_apply
+    fi
+}
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 5. SYSTEM INFO HELPERS
+# ══════════════════════════════════════════════════════════════════════════════
+
+get_cpu_usage() { top -bn1 2>/dev/null | grep "Cpu(s)" | awk '{print $2}' | cut -d'%' -f1 || echo "N/A"; }
+get_mem_usage() { free 2>/dev/null | awk '/Mem:/ {printf "%.0f%%", $3/$2 * 100}' || echo "N/A"; }
+# ══════════════════════════════════════════════════════════════════════════════
+# 5.5 AUTO-UPDATE SYSTEM
+# ══════════════════════════════════════════════════════════════════════════════
+
+# Branch to update from: the one this copy was installed from, unless overridden.
+update_branch() {
+    local b="${SAMNET_BRANCH:-}"
+    [[ -z "$b" ]] && b=$(sed -n 's#^ref: refs/heads/##p' "$INSTALL_DIR/.git/HEAD" 2>/dev/null)
+    echo "${b:-main}"
+}
+
+get_remote_version() {
+    # Fetch just the version line from remote script (timeout 10s)
+    # Streams through grep to avoid loading entire file into memory
+    curl -fsSL --max-time 10 "$REPO_RAW_URL/$(update_branch)/samnet.sh" 2>/dev/null | \
+        grep -m1 'readonly SAMNET_VERSION=' | cut -d'"' -f2 | grep .
+}
+
+version_compare() {
+    # Returns: 0 if $1 > $2, 1 if equal, 2 if $1 < $2
+    # A suffix (1.0.4-beta) and a leading "v" are ignored; 1.0 equals 1.0.0
+    local IFS=. i n1 n2
+    local v1="${1#v}" v2="${2#v}"
+    local v1_arr=(${v1%%-*}) v2_arr=(${v2%%-*})
+
+    for ((i=0; i < ${#v1_arr[@]} || i < ${#v2_arr[@]}; i++)); do
+        n1="${v1_arr[i]:-0}"; n1="${n1%%[^0-9]*}"
+        n2="${v2_arr[i]:-0}"; n2="${n2%%[^0-9]*}"
+        ((10#${n1:-0} > 10#${n2:-0})) && return 0
+        ((10#${n1:-0} < 10#${n2:-0})) && return 2
+    done
+    return 1
+}
+
+do_update() {
+    local remote_version cmp branch backup installer tmp=""
+    ui_draw_header_mini "System Update"
+    log_info "Checking for updates..."
+
+    if ! remote_version=$(get_remote_version); then
+        log_error "Cannot read the latest version from GitHub. Check your internet connection."
+        return 1
+    fi
+
+    echo ""
+    echo "  Current version: ${T_CYAN}v${SAMNET_VERSION}${T_RESET}"
+    echo "  Latest version:  ${T_GREEN}v${remote_version}${T_RESET}"
+    echo ""
+
+    version_compare "$remote_version" "$SAMNET_VERSION"
+    cmp=$?
+    if [[ $cmp -eq 1 ]]; then
+        log_success "You are running the latest version!"
+        return 0
+    elif [[ $cmp -eq 2 ]]; then
+        log_warn "Local version is newer than remote (dev build?)"
+        return 0
+    fi
+
+    echo "  ${T_DIM}Your data will be preserved:${T_RESET}"
+    echo "  ${T_DIM}  ✓ WireGuard configs  ✓ Peers & clients${T_RESET}"
+    echo "  ${T_DIM}  ✓ Database settings  ✓ Firewall rules${T_RESET}"
+    echo ""
+    if ! ui_confirm "Apply update now?"; then
+        log_info "Update cancelled."
+        return 0
+    fi
+
+    backup="/root/samnet-backups/samnet.sh-$SAMNET_VERSION"
+    ( umask 077; mkdir -p "${backup%/*}" && cp "$0" "$backup" ) 2>/dev/null || backup=""
+
+    # install.sh replaces the program files and never touches clients/.
+    branch=$(update_branch)
+    installer="$INSTALL_DIR/install.sh"
+    if ! grep -q -- '--download-only' "$installer" 2>/dev/null; then
+        tmp=$(mktemp) && EXIT_CLEANUP+=("$tmp") && installer="$tmp"
+        if ! curl -fsSL --max-time 30 "$REPO_RAW_URL/$branch/install.sh" -o "$tmp" || ! grep -q -- '--download-only' "$tmp"; then
+            log_error "Download failed. Nothing was changed."
+            return 1
+        fi
+    fi
+    if ! bash "$installer" --download-only --branch "$branch" </dev/null; then
+        log_error "Update failed. You are still on v${SAMNET_VERSION}."
+        return 1
+    fi
+
+    if [[ -n "$backup" ]]; then echo "  ${T_DIM}Previous script saved: $backup${T_RESET}"; fi
+    on_exit; EXIT_CLEANUP=()  # exec does not run the EXIT trap
+    SAMNET_POST_UPDATE=1 exec "$INSTALL_DIR/samnet.sh"
+}
+
+# ─── After an update ──────────────────────────────────────────────────────────
+
+# One real file: /opt/samnet/samnet.sh. v1.0.4 ran a second copy (/opt/samnet/samnet)
+# that updates never reached; it becomes a link.
+install_self() {
+    local me tmp target="$INSTALL_DIR/samnet.sh"
+    me=$(realpath "$0" 2>/dev/null)
+    mkdir -p "$INSTALL_DIR" || return 1
+    if [[ "$me" != "$target" ]] && { [[ "$me" != "$INSTALL_DIR/samnet" ]] || [[ ! -f "$target" ]]; }; then
+        [[ -f "$me" ]] && tmp=$(mktemp "$INSTALL_DIR/.samnet.XXXXXX") || return 1
+        cp "$me" "$tmp" && mv -f "$tmp" "$target" || { rm -f "${tmp:?}"; return 1; }
+    fi
+    chmod 755 "$target" || return 1
+    if [[ "$(readlink "$INSTALL_DIR/samnet")" != "samnet.sh" ]]; then ln -sfn samnet.sh "$INSTALL_DIR/samnet" || return 1; fi
+    if [[ "$(readlink /usr/local/bin/samnet)" != "$target" ]]; then ln -sfn "$target" /usr/local/bin/samnet || return 1; fi
+}
+
+# Older versions could start the API with a wrong clients folder. Copy the configs
+# of known peers from there. Must run before the old container is removed.
+rescue_client_files() {
+    local src name
+    src=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/opt/samnet/clients"}}{{.Source}}{{end}}{{end}}' samnet-wg-api 2>/dev/null)
+    [[ -d "$src" && "$(realpath "$src")" != "$(realpath -m "$CLIENT_DIR")" ]] || return 0
+    ( umask 077; mkdir -p "$CLIENT_DIR" )
+    while IFS= read -r name; do
+        if [[ -f "$src/$name.conf" && ! -e "$CLIENT_DIR/$name.conf" ]]; then
+            cp -p "$src/$name.conf" "$CLIENT_DIR/" && log_info "Recovered client config '$name' from $src"
+        fi
+    done < <(db_query "SELECT name FROM peers;")
+}
+
+services_hash() {
+    ( cd "$INSTALL_DIR/services" 2>/dev/null && find . -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -c1-64 )
+}
+
+# Containers run and were built from an older services/ folder.
+services_outdated() {
+    local built
+    [[ -d "$INSTALL_DIR/services" ]] && docker container inspect samnet-wg-api &>/dev/null || return 1
+    [[ "$1" != "$(db_get_config services_built)" ]] || return 1
+    # The updater of v1.0.4 started the API outside the host network, where it cannot reach wg0.
+    [[ "$(docker inspect -f '{{.HostConfig.NetworkMode}}' samnet-wg-api 2>/dev/null)" == "host" ]] || return 0
+    built=$(docker image inspect -f '{{.Created}}' samnet-wg/api:latest 2>/dev/null) || return 0
+    [[ -n "$(find "$INSTALL_DIR/services" -type f -newermt "$built" -print -quit 2>/dev/null)" ]]
+}
+
+# Brings the installed system in step with this script. Runs once per changed script,
+# however it got here: our updater, install.sh, git pull, or the updater of v1.0.4.
+post_update() {
+    local rev services rc=0
+    [[ "$(realpath "$0" 2>/dev/null)" == "$INSTALL_DIR/samnet.sh" ]] || return 0
+    [[ -f "$WG_CONF" && -f "$DB_PATH" ]] && command -v sqlite3 &>/dev/null || return 0
+
+    rev=$(sha256sum "$INSTALL_DIR/samnet.sh" | cut -c1-64)
+    services=$(services_hash)
+    if [[ "$(db_get_config script_applied)" == "$rev" ]] && ! services_outdated "$services"; then return 0; fi
+
+    # ensure_db_init ends the program on a damaged database; the menu can repair it.
+    if [[ "$(sqlite3 -batch -cmd ".timeout 5000" "$DB_PATH" "PRAGMA quick_check(1);" 2>/dev/null)" != "ok" ]]; then
+        log_error "The update is not applied yet: the database cannot be read. Run 'samnet' and choose Repair."
+        return 1
+    fi
+
+    log_step "Applying v${SAMNET_VERSION} to this system..."
+    install_self || rc=1
+    ensure_db_init
+    rescue_client_files
+    ensure_system_integration || rc=1
+    if services_outdated "$services"; then
+        log_step "Updating the Web UI and API containers (this may take a few minutes)..."
+        rebuild_docker || { rc=1; log_warn "Containers were not updated. Try again with: samnet --rebuild"; }
+    fi
+    # Recorded even after a failure: the messages say what to do, and a broken
+    # build must not start again on every launch.
+    db_set_config services_built "$services"
+    db_set_config script_applied "$rev"
+    if [[ $rc -eq 0 ]]; then log_success "SamNet-WG v${SAMNET_VERSION} is active."; fi
+    return $rc
+}
+
+check_for_updates_silent() {
+    # Background check for updates (non-blocking)
+    # Called on TUI startup, shows notification if update available
+    local remote_version
+    remote_version=$(get_remote_version) || return 0
+    version_compare "$remote_version" "$SAMNET_VERSION" || return 0
+    echo "  ${T_YELLOW}●${T_RESET} Update        ${T_YELLOW}v${remote_version} available (run: samnet --update)${T_RESET}"
+}
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 6. CORE INFRASTRUCTURE ENGINE
+# ══════════════════════════════════════════════════════════════════════════════
+
+# debian | rhel | "" (not supported)
+os_family() {
+    local ids
+    ids=$( . /etc/os-release 2>/dev/null && echo " ${ID:-} ${ID_LIKE:-} " )
+    case "$ids" in
+        *" debian "*|*" ubuntu "*|*" raspbian "*) echo debian ;;
+        *" rhel "*|*" fedora "*|*" centos "*|*" rocky "*|*" almalinux "*) echo rhel ;;
+    esac
+}
+
+# pkg_install PACKAGE...: shows the package manager's own error when it fails.
+pkg_install() {
+    local log rc; log=$(mktemp) || return 1
+    log_info "Installing packages: $*"
+    if [[ "$(os_family)" == "debian" ]]; then
+        # Fresh servers often run unattended-upgrades, so wait for the dpkg lock.
+        if [[ "${PKG_LISTS_FRESH:-}" != "1" ]]; then
+            if timeout 300 apt-get -o DPkg::Lock::Timeout=180 update -qq </dev/null >"$log" 2>&1; then PKG_LISTS_FRESH=1
+            else log_warn "apt-get update failed, trying with the old package lists: $(tail -n 1 "$log")"; fi
+        fi
+        DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 \
+            apt-get -o DPkg::Lock::Timeout=180 install -y -qq "$@" </dev/null >"$log" 2>&1; rc=$?
+    else
+        dnf install -y -q "$@" </dev/null >"$log" 2>&1; rc=$?
+    fi
+    if [[ $rc -ne 0 ]]; then
+        log_error "Could not install: $*"
+        tail -n 6 "$log" | sed 's/^/      /' >&2
+    fi
+    rm -f "${log:?}"
+    return $rc
+}
+
+# ensure_dependencies [true]: installs what is missing, with "true" also Docker.
+# Returns 1 when something is still missing that is really needed.
+ensure_dependencies() {
+    local family spec cmd deb rpm need=() cmds=()
+    family=$(os_family)
+    if [[ -z "$family" ]]; then
+        log_error "This Linux distribution is not supported. SamNet-WG needs a Debian, Ubuntu, RHEL, Rocky, Alma, CentOS or Fedora system."
+        return 1
+    fi
+    for spec in sqlite3:sqlite3:sqlite curl:curl:curl wg:wireguard-tools:wireguard-tools nft:nftables:nftables \
+                iptables:iptables:iptables-nft ip:iproute2:iproute ss:iproute2:iproute awk:gawk:gawk flock:util-linux:util-linux; do
+        IFS=: read -r cmd deb rpm <<< "$spec"
+        command -v "$cmd" &>/dev/null && continue
+        cmds+=("$cmd")
+        if [[ "$family" == "debian" ]]; then need+=("$deb"); else need+=("$rpm"); fi
+    done
+    if [[ "$family" == "rhel" ]] && ! command -v qrencode &>/dev/null && ! grep -qi '^ID="\?fedora' /etc/os-release && ! rpm -q epel-release &>/dev/null; then
+        # qrencode (and wireguard-tools on some releases) is in EPEL.
+        pkg_install epel-release 2>/dev/null || \
+            pkg_install "https://dl.fedoraproject.org/pub/epel/epel-release-latest-$(rpm -E %rhel).noarch.rpm" || \
+            log_warn "EPEL repository is not available. QR codes may be missing."
+    fi
+    if [[ ${#need[@]} -gt 0 ]]; then
+        pkg_install "${need[@]}"
+        hash -r
+        for cmd in "${cmds[@]}"; do
+            if ! command -v "$cmd" &>/dev/null; then
+                log_error "The command '$cmd' is still missing, so the VPN cannot be set up. Install it by hand and run this again."
+                return 1
+            fi
+        done
+    fi
+    command -v qrencode &>/dev/null || pkg_install qrencode || log_warn "qrencode is missing: QR codes cannot be shown."
+    command -v openssl &>/dev/null || pkg_install openssl || log_warn "openssl is missing: no login for the Web UI can be made."
+    if [[ ! -d /etc/cron.d ]] || ! { command -v cron || command -v crond; } &>/dev/null; then
+        if [[ "$family" == "debian" ]]; then pkg_install cron; else pkg_install cronie; fi || \
+            log_warn "No cron service: expiry dates and data limits work only while the API runs."
+    fi
+    [[ "${1:-}" != "true" ]] || ensure_docker
+}
+
+# Docker is needed for the API and the Web UI, not for the VPN.
+ensure_docker() {
+    local id i
+    if command -v docker &>/dev/null && docker --version 2>/dev/null | grep -qi podman; then
+        log_warn "The 'docker' command here is Podman, which is not supported."
+        return 1
+    fi
+    if ! command -v docker &>/dev/null; then
+        if [[ "$(os_family)" == "debian" ]]; then
+            pkg_install docker.io || return 1
+        else
+            id=$( . /etc/os-release; echo "$ID" ); [[ "$id" == "fedora" || "$id" == "rhel" ]] || id=centos
+            if ! curl -fsSL --max-time 30 "https://download.docker.com/linux/$id/docker-ce.repo" -o /etc/yum.repos.d/docker-ce.repo; then
+                rm -f /etc/yum.repos.d/docker-ce.repo
+                log_warn "Cannot reach download.docker.com to install Docker."
+                return 1
+            fi
+            pkg_install docker-ce docker-ce-cli containerd.io docker-buildx-plugin || return 1
+        fi
+        hash -r
+    fi
+    docker info &>/dev/null && return 0
+    systemctl enable --now docker >/dev/null 2>&1
+    for ((i = 0; i < 30; i++)); do docker info &>/dev/null && return 0; sleep 1; done
+    log_warn "Docker is installed but does not answer: $(docker info 2>&1 | grep -iE 'error|cannot' | head -n 1)"
+    return 1
+}
+
+# Decrypts a stored peer key. Only the API binary can do this (AES-GCM).
+decrypt_peer_key() {
+    local priv
+    [[ -n "$1" ]] && command -v docker &>/dev/null || return 1
+    priv=$(docker exec samnet-wg-api /home/samnet/api -decrypt "$1" 2>/dev/null) || return 1
+    [[ "$priv" =~ ^[A-Za-z0-9+/]{43}=$ ]] && echo "$priv"
+}
+
+
+# Copies the files an install changes, so that a failed one can be undone.
+snapshot_install() {
+    INSTALL_SNAP=$(mktemp -d /root/.samnet-snap.XXXXXX) || return 1
+    local f
+    for f in /etc/wireguard/wg0.conf /etc/wireguard/privatekey /etc/wireguard/publickey "$FW_PORTS_FILE" "$FW_UP_SCRIPT"; do
+        [[ -f "$f" ]] && { cp -p "$f" "$INSTALL_SNAP/" || return 1; }
+    done
+    return 0
+}
+
+# rollback_install REASON: put back WireGuard and the firewall as they were before.
+rollback_install() {
+    log_error "Installation stopped: ${1:-unknown reason}"
+    [[ -d "${INSTALL_SNAP:-}" ]] || return 0
+    log_warn "Putting back the previous WireGuard and firewall state..."
+    local f name
+    [[ -f "$INSTALL_SNAP/firewall.sh" || ! -x "$FW_UP_SCRIPT" ]] || "$FW_UP_SCRIPT" down
+    for f in /etc/wireguard/wg0.conf /etc/wireguard/privatekey /etc/wireguard/publickey "$FW_PORTS_FILE" "$FW_UP_SCRIPT"; do
+        name="${f##*/}"
+        if [[ -f "$INSTALL_SNAP/$name" ]]; then cp -p "$INSTALL_SNAP/$name" "$f"; else rm -f "${f:?}"; fi
+    done
+    if [[ -f "$INSTALL_SNAP/$FW_PORTS_NAME" ]]; then
+        # Files from old versions do not empty the table first.
+        { printf 'table inet samnet-ports {}\ndelete table inet samnet-ports\n'; cat "$FW_PORTS_FILE"; } | nft -f - 2>/dev/null
+    else
+        nft delete table inet samnet-ports 2>/dev/null
+    fi
+    if [[ -f "$INSTALL_SNAP/wg0.conf" ]]; then
+        if wg_is_up; then wg_apply; else systemctl start wg-quick@wg0 2>/dev/null; fi
+    else
+        systemctl disable --now wg-quick@wg0 >/dev/null 2>&1
+        nft delete table ip samnet-nat 2>/dev/null
+    fi
+    rm -rf "${INSTALL_SNAP:?}"; INSTALL_SNAP=""
+    return 0
+}
+
+gen_server_keys() {
+    local priv
+    mkdir -p /etc/wireguard && chmod 700 /etc/wireguard || return 1
+    if [[ ! -s /etc/wireguard/privatekey ]]; then
+        priv=$(wg genkey) && [[ -n "$priv" ]] || { log_error "wg genkey failed"; return 1; }
+        ( umask 077; printf '%s\n' "$priv" > /etc/wireguard/privatekey ) || { log_error "Cannot write /etc/wireguard/privatekey"; return 1; }
+        log_success "Server keys generated"
+    fi
+    chmod 600 /etc/wireguard/privatekey
+    if ! wg pubkey < /etc/wireguard/privatekey > /etc/wireguard/publickey 2>/dev/null; then
+        log_error "/etc/wireguard/privatekey does not contain a valid key"
+        return 1
+    fi
+}
+
+# True when this tool wrote wg0.conf.
+wg_conf_is_ours() { grep -qsE '^[[:space:]]*PostUp[[:space:]]*=.*/etc/samnet/' "$WG_CONF"; }
+
+# A wg0.conf that somebody made by hand can be taken over only if clients notice
+# nothing. Prints the reason and returns 1 when that is not possible.
+check_handmade_conf() {
+    [[ -f "$WG_CONF" ]] && ! wg_conf_is_ours || return 0
+    local addr
+    if [[ -z "$(conf_get "$WG_CONF" PrivateKey | wg pubkey 2>/dev/null)" ]]; then
+        log_error "$WG_CONF exists but has no valid PrivateKey line."
+        return 1
+    fi
+    if [[ -z "$(conf_get "$WG_CONF" ListenPort)" && -n "$(conf_get "$WG_CONF" Endpoint)" ]]; then
+        log_error "wg0 on this machine is a VPN client, not a server. Rename it first, for example to wg1."
+        return 1
+    fi
+    addr=$(conf_get "$WG_CONF" Address)
+    if ! valid_cidr "$addr" || [[ "${addr%/*}" != "$(subnet_server_ip "$addr")" ]]; then
+        log_error "$WG_CONF uses 'Address = $addr'. SamNet-WG needs one IPv4 address that is the first one of a /16 to /30 network, like 10.8.0.1/24."
+        return 1
+    fi
+}
+
+# Take the key of a hand-made wg0.conf. Its peers stay in the file as they are.
+adopt_handmade_conf() {
+    [[ -f "$WG_CONF" ]] && ! wg_conf_is_ours || return 0
+    local priv
+    priv=$(conf_get "$WG_CONF" PrivateKey)
+    [[ -f "$WG_CONF.before-samnet" ]] || cp -p "$WG_CONF" "$WG_CONF.before-samnet" || { log_error "Cannot back up $WG_CONF"; return 1; }
+    chmod 600 "$WG_CONF.before-samnet"
+    if [[ -s /etc/wireguard/privatekey && "$(cat /etc/wireguard/privatekey)" != "$priv" ]]; then
+        cp -p /etc/wireguard/privatekey /etc/wireguard/privatekey.before-samnet || return 1
+    fi
+    ( umask 077; printf '%s\n' "$priv" > /etc/wireguard/privatekey ) || { log_error "Cannot write /etc/wireguard/privatekey"; return 1; }
+    log_success "Existing WireGuard server taken over: same key, port, address and peers."
+    log_info "Copy of the old file: $WG_CONF.before-samnet"
+    if grep -qiE '^[[:space:]]*(PreUp|PostUp|PreDown|PostDown|Table|FwMark)[[:space:]]*=' "$WG_CONF.before-samnet"; then
+        log_warn "Its own PostUp/PostDown/Table lines are not used any more. SamNet-WG sets up NAT itself."
+    fi
 }
 
 # ══════════════════════════════════════════════════════════════════════════════
 # 6.6 HTTPS/SSL CONFIGURATION
 # ══════════════════════════════════════════════════════════════════════════════
 
+# setup_https DOMAIN [EMAIL]: certificate from Let's Encrypt, then the Web UI on 443.
 setup_https() {
-    local domain="$1"
-    local email="${2:-admin@$domain}"
-    
-    log_info "Setting up HTTPS for $domain..."
-    
-    # Install certbot if missing
+    local domain="$1" email="${2:-}" mail_opt=(--register-unsafely-without-email) log old_mode old_ui
+    if valid_ipv4 "$domain" || ! valid_endpoint_host "$domain"; then
+        log_error "'$domain' is not a domain name. HTTPS needs one, like vpn.example.com."
+        return 1
+    fi
+    https_ports_free || return 1
+    [[ -n "$email" ]] && mail_opt=(--email "$email")
     if ! command -v certbot &>/dev/null; then
-        log_info "Installing certbot..."
-        apt-get update -qq
-        apt-get install -y -qq certbot
+        pkg_install certbot || return 1
+        hash -r
     fi
-    
-    # Create webroot directory
     mkdir -p /var/www/certbot
-    
-    # Stop any service on port 80 temporarily
-    local ui_was_running=false
-    local ui_container=$(docker ps --format '{{.Names}}' | grep -E "^samnet(-wg)?-ui$" | head -1)
-    if [[ -n "$ui_container" ]]; then
-        docker stop "$ui_container" &>/dev/null
-        ui_was_running=true
+    # Opens the ports 80 and 443 in our firewall before the check from outside.
+    old_mode=$(db_get_config web_ui_mode); old_ui=$(db_get_config web_ui_enabled)
+    db_set_config web_ui_mode https && db_set_config web_ui_enabled true && apply_firewall || return 1
+    log_info "Requesting a certificate for $domain (port 80 must be reachable from the internet)..."
+    log=$(mktemp) || return 1
+    # The Web UI uses port 80, so certbot stops it for a moment, also at every renewal.
+    if ! certbot certonly --standalone -d "$domain" --non-interactive --agree-tos "${mail_opt[@]}" \
+            --cert-name samnet-wg --pre-hook "docker stop samnet-wg-ui || true" \
+            --post-hook "docker start samnet-wg-ui || true" </dev/null >"$log" 2>&1; then
+        log_error "No certificate for $domain. Certbot says:"
+        grep -vE '^[[:space:]]*$|^[- ]+$' "$log" | tail -n 8 | sed 's/^/      /' >&2
+        rm -f "${log:?}"
+        db_set_config web_ui_mode "${old_mode:-lan}"; db_set_config web_ui_enabled "${old_ui:-false}"
+        apply_firewall >/dev/null
+        return 1
     fi
-    
-    # Obtain certificate
-    if certbot certonly --standalone \
-        -d "$domain" \
-        --non-interactive \
-        --agree-tos \
-        --email "$email" \
-        --cert-name samnet-wg; then
-        
-        log_success "SSL certificate obtained!"
-        db_set_config "ssl_domain" "$domain"
-        db_set_config "ssl_enabled" "true"
-        
-        # Setup auto-renewal cron (uses samnet-wg-ui)
-        if ! crontab -l 2>/dev/null | grep -q "certbot renew"; then
-            (crontab -l 2>/dev/null; echo "0 3 * * * certbot renew --quiet --post-hook 'docker restart samnet-wg-ui'") | crontab -
-            log_info "Auto-renewal cron job added"
-        fi
-    else
-        log_error "Failed to obtain SSL certificate"
-        log_warn "Make sure port 80 is open and $domain points to this server"
-        db_set_config "ssl_enabled" "false"
+    rm -f "${log:?}"
+    if ! systemctl enable --now certbot.timer >/dev/null 2>&1 && ! systemctl enable --now certbot-renew.timer >/dev/null 2>&1; then
+        echo "17 3 * * * root certbot renew --quiet" > /etc/cron.d/samnet-wg-certbot
     fi
-    
-    # Restart UI if it was running
-    [[ "$ui_was_running" == true && -n "$ui_container" ]] && docker start "$ui_container" &>/dev/null
-}
-
-run_ddns_wizard() {
-    show_banner
-    section "DDNS Setup Wizard"
-    
-    printf "\n  ${C_BOLD}What is DDNS?${C_RESET}\n"
-    printf "  Dynamic DNS gives you a stable domain name even if your\n"
-    printf "  IP address changes. Free options include DuckDNS and No-IP.\n\n"
-    
-    printf "  ${C_BOLD}Choose a provider:${C_RESET}\n\n"
-    menu_option "1" "DuckDNS" "Free, simple, recommended"
-    menu_option "2" "No-IP" "Popular, requires account"
-    menu_option "3" "Dynu" "Flexible, free tier"
-    menu_option "4" "Custom domain" "You own a domain"
-    menu_option "S" "Skip" "Use raw WAN IP"
-    menu_option "B" "Back" ""
-    
-    printf "\n${C_CYAN}❯${C_RESET} "
-    local c=$(read_key)
-    
-    case "${c^^}" in
-        1)
-            show_banner
-            section "DuckDNS Setup"
-            printf "\n  ${C_BOLD}Step 1:${C_RESET} Go to ${C_CYAN}https://duckdns.org${C_RESET}\n"
-            printf "  ${C_BOLD}Step 2:${C_RESET} Sign in with Google/GitHub\n"
-            printf "  ${C_BOLD}Step 3:${C_RESET} Create a subdomain (e.g., myvpn)\n"
-            printf "  ${C_BOLD}Step 4:${C_RESET} Copy your token from the page\n\n"
-            
-            local subdomain=$(prompt "Enter subdomain" "myvpn")
-            local token=$(prompt "Enter token")
-            
-            if [[ -n "$subdomain" && -n "$token" ]]; then
-                db_set_config "ddns_provider" "duckdns"
-                db_set_config "ddns_domain" "${subdomain}.duckdns.org"
-                db_set_config "ddns_token" "$token"
-                log_success "DuckDNS configured: ${subdomain}.duckdns.org"
-                echo "${subdomain}.duckdns.org"
-            fi
-            ;;
-        2|3)
-            log_warn "Provider setup coming soon. Using WAN IP for now."
-            ;;
-        4)
-            local domain=$(prompt "Enter your domain" "vpn.example.com")
-            if [[ -n "$domain" ]]; then
-                db_set_config "ddns_domain" "$domain"
-                db_set_config "ddns_provider" "custom"
-                echo "$domain"
-            fi
-            ;;
-        S)
-            log_info "Skipping DDNS. Using WAN IP directly."
-            echo "$(db_get_config wan_ip)"
-            ;;
-        *)
-            return 1
-            ;;
-    esac
+    db_set_config ssl_domain "$domain" && db_set_config ssl_enabled true || { log_error "Settings could not be saved"; return 1; }
+    start_ui_container
 }
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -2288,1249 +1989,1020 @@ SIZE_PRESETS=(
     "colossal|10.100.0.0/17|32766|/17 - Colossal (up to 32,766 devices)"
 )
 
-show_subnet_help() {
-    clear_screen
-    draw_header
-    ui_info_box "Subnet Configuration Help"
-    echo
-    echo -e "  ${C_BOLD}WHAT IS A SUBNET?${C_RESET}"
-    echo "  WireGuard creates a private virtual network using IP addresses from a subnet"
-    echo "  (IP range) you choose. This range should NOT conflict with your existing network."
-    echo
-    echo -e "  ${C_BOLD}CHOOSING A SIZE (/28, /24, etc.)${C_RESET}"
-    echo "  The number after the slash determines how many devices can connect:"
-    echo "    /28 = 14 devices    - Home lab, personal use"
-    echo "    /25 = 126 devices   - Small business"
-    echo "    /24 = 254 devices   - Most common, good default"
-    echo "    /22 = 1,022 devices - Large enterprise"
-    echo "    /20 = 4,094 devices - Service provider"
-    echo
-    echo -e "  ${C_BOLD}AVOIDING CONFLICTS${C_RESET}"
-    echo "  Common networks to avoid overlap with:"
-    echo "    • Your home/office LAN: usually 192.168.1.0/24 or 192.168.0.0/24"
-    echo "    • Docker default: 172.17.0.0/16"
-    echo "    • Cloud VPCs: often 10.0.0.0/8 ranges"
-    echo
-    echo -e "  ${C_BOLD}IP POOLS EXPLAINED${C_RESET}"
-    echo "    Pool A (10.100.0.x)  - Default, works for most setups"
-    echo "    Pool B (10.200.0.x)  - Alternative if 10.100 conflicts"
-    echo "    Pool C (10.50.0.x)   - Lower range, avoids common VPCs"
-    echo "    Pool D (172.30.0.x)  - Class B, good for Docker environments"
-    echo "    Pool E (192.168.100.x) - Familiar format, easy to remember"
-    echo
-    draw_footer
-    read -p "  Press Enter to return to subnet selection..." _
-}
-
-show_subnet_wizard() {
-    while true; do
-        clear_screen
-        draw_header
-        ui_info_box "VPN Subnet Configuration"
-        echo
-        echo -e "  ${T_BOLD}${T_WHITE}STEP 1: Choose by SIZE (how many devices)${T_RESET}"
-        echo
-        
-        local i=1
-        for preset in "${SIZE_PRESETS[@]}"; do
-            IFS='|' read -r id cidr max desc <<< "$preset"
-            printf "    ${T_CYAN}%d)${T_RESET} %-18s ${T_WHITE}%s${T_RESET}\n" "$i" "$cidr" "$desc"
-            ((i++))
-        done
-        
-        echo
-        echo -e "  ${T_BOLD}${T_WHITE}STEP 2: Or choose by IP POOL (to avoid conflicts)${T_RESET}"
-        echo
-        
-        for preset in "${IP_POOL_PRESETS[@]}"; do
-            IFS='|' read -r id cidr max desc <<< "$preset"
-            printf "    ${T_CYAN}%d)${T_RESET} ${T_WHITE}%s${T_RESET}\n" "$i" "$desc"
-            ((i++))
-        done
-        
-        echo
-        echo "    ${T_CYAN}C)${T_RESET} Custom CIDR (advanced users)"
-        echo "    ${T_CYAN}H)${T_RESET} Help - What do these options mean?"
-        echo "    ${T_CYAN}B)${T_RESET} Back to menu"
-        echo
-        ui_draw_footer
-        
-        # Explicitly show default in prompt
-        read -p "  Select [1-10, C, H, B] (default=3): " choice
-        choice=${choice:-3}  # Auto-select 3 if Enter is pressed
-        
-        local selected_cidr="10.100.0.0/24"
-        local selected_preset="large"
-        
-        case "$choice" in
-            [1-5])
-                IFS='|' read -r selected_preset selected_cidr _ _ <<< "${SIZE_PRESETS[$((choice-1))]}"
-                ;;
-            [6-9]|10)
-                local pool_idx=$((choice-6))
-                IFS='|' read -r selected_preset selected_cidr _ _ <<< "${IP_POOL_PRESETS[$pool_idx]}"
-                ;;
-            [Cc])
-                echo
-                echo -e "  ${C_YELLOW}Enter a private IP range in CIDR notation.${C_RESET}"
-                echo "  Examples: 10.10.0.0/24, 172.20.0.0/22, 192.168.50.0/24"
-                echo
-                read -p "  Custom CIDR: " custom_cidr
-                if [[ "$custom_cidr" =~ ^(10|172\.(1[6-9]|2[0-9]|3[01])|192\.168)\.[0-9]+\.[0-9]+/[0-9]+$ ]]; then
-                    selected_cidr="$custom_cidr"
-                    selected_preset="custom"
-                else
-                    log_error "Invalid CIDR format. Must be a private IP range with /prefix."
-                    sleep 2
-                    continue
-                fi
-                ;;
-            [Hh])
-                show_subnet_help
-                continue
-                ;;
-            [Bb])
-                return
-                ;;
-            *)
-                log_error "Invalid selection. Try again."
-                sleep 1
-                continue
-                ;;
-        esac
-        
-        # Confirm selection
-        echo
-        echo -e "  ${C_GREEN}Selected:${C_RESET} $selected_cidr (preset: $selected_preset)"
-        read -p "  Apply this subnet? [Y/n]: " confirm
-        if [[ "${confirm:-y}" =~ ^[Yy]$ ]]; then
-            # Save to database
-            db_set_config "subnet_cidr" "$selected_cidr"
-            db_set_config "subnet_preset" "$selected_preset"
-            
-            log_success "Subnet configured: $selected_cidr"
-            
-            # Apply changes to brain
-            write_wg_conf
-            ensure_wg_up
-            apply_firewall
-            
-            sleep 2
-            return
-        fi
-    done
-}
-
-get_current_subnet() {
-    db_get_config "subnet_cidr" || echo "10.100.0.0/24"
-}
-
+# Start wg0, or bring a running wg0 in line with wg0.conf.
 ensure_wg_up() {
-    log_info "Starting WireGuard service..."
+    local want live mtu
     systemctl enable wg-quick@wg0 >/dev/null 2>&1
-    
-    if ! systemctl start wg-quick@wg0; then
-        log_error "WireGuard failed to start!"
-        echo -e "\n${T_YELLOW}--- DEBUG LOGS START ---${T_RESET}"
-        journalctl -n 20 -u wg-quick@wg0 --no-pager
-        echo -e "${T_YELLOW}--- DEBUG LOGS END ---${T_RESET}\n"
-        
-        echo -e "${T_CYAN}Config Dump:${T_RESET}"
-        cat /etc/wireguard/wg0.conf
+    if wg_is_up; then
+        want=$(conf_get "$WG_CONF" Address)
+        live=$(ip -4 -o addr show dev wg0 | awk '{print $4; exit}')
+        if [[ "$want" == "$live" ]]; then
+            mtu=$(conf_get "$WG_CONF" MTU)
+            [[ -n "$mtu" ]] && ip link set dev wg0 mtu "$mtu" 2>/dev/null
+            if ! wg_apply; then log_error "$PEER_ERR"; return 1; fi
+            log_success "WireGuard is running with the current settings"
+            return 0
+        fi
+        log_info "Server address changes from $live to $want, restarting WireGuard..."
+        usage_collect
+        if systemctl is-active --quiet wg-quick@wg0; then systemctl stop wg-quick@wg0; else wg-quick down wg0 >/dev/null 2>&1; fi
+        wg_is_up && ip link del wg0 2>/dev/null
+    else
+        log_info "Starting WireGuard..."
+    fi
+    if ! systemctl restart wg-quick@wg0 || ! wg_is_up; then
+        log_error "WireGuard did not start. Last log lines:"
+        journalctl -n 15 -u wg-quick@wg0 --no-pager -o cat 2>/dev/null | sed -E 's#[A-Za-z0-9+/]{42,}=?#(key hidden)#g; s/^/      /' >&2
+        want=$(conf_get "$WG_CONF" ListenPort)
+        if ss -Hlnup "sport = :$want" 2>/dev/null | grep -q .; then
+            log_error "UDP port $want is already used: $(ss -Hlnup "sport = :$want" | awk '{print $NF; exit}')"
+        fi
         return 1
     fi
     log_success "WireGuard is running"
-    
-    # Enable IP forwarding persistently
-    if [[ "$(sysctl -n net.ipv4.ip_forward)" != "1" ]]; then
-        sysctl -w net.ipv4.ip_forward=1 >/dev/null
-        echo "net.ipv4.ip_forward=1" > /etc/sysctl.d/99-samnet.conf
-    fi
 }
 
-apply_firewall() {
-    local wan_iface=$(ip route get 8.8.8.8 2>/dev/null | awk '{print $5; exit}')
-    local port=$(db_get_config "listen_port")
-    port="${port:-51820}"
-    
-    validate_interface "$wan_iface" || { log_error "Invalid WAN interface"; return 1; }
-    
-    local backup="/tmp/nftables.backup.$$"
-    nft list ruleset > "$backup" 2>/dev/null || true
-    
-    modprobe nft_chain_nat_ipv4 2>/dev/null || true
-    
-    # Get firewall mode (default: samnet-managed)
-    local firewall_mode=$(db_get_config "firewall_mode")
-    firewall_mode="${firewall_mode:-samnet}"
-    
-    # Always clean up our tables first
-    nft delete table inet samnet-filter 2>/dev/null || true
-    nft delete table ip samnet-nat 2>/dev/null || true
-    nft delete table ip6 samnet-nat6 2>/dev/null || true
-    
-    # ─── Create SamNet config directory ───
-    mkdir -p /etc/samnet
-    
-    # ─── Mode-specific firewall setup ───
-    # Write to /etc/samnet/samnet.nft (NOT /etc/nftables.conf - preserves user config)
-    if [[ "$firewall_mode" == "samnet" ]]; then
-        # Full samnet firewall management (filter + nat)
-        cat > /etc/samnet/samnet.nft <<EOF
-# SamNet-WG Firewall Rules
-# Auto-generated - do not edit manually
-table inet samnet-filter {
-    chain input {
-        type filter hook input priority 0; policy accept;
-        iifname "lo" accept
-        iifname "wg0" accept
-        ct state established,related accept
-    }
-    chain forward {
-        type filter hook forward priority 10; policy accept;
-        # Allow established/related traffic (most common case, handles return traffic)
-        ct state established,related accept
-        # WireGuard VPN traffic
-        iifname "$wan_iface" oifname "wg0" ct state established,related accept
-        iifname "wg0" oifname "$wan_iface" accept
-        iifname "wg0" oifname "wg0" accept
-        # Docker bridge traffic is already handled by Docker's own rules at priority 0
-        # We run at priority 10 (after Docker) with policy accept, so we don't interfere
-    }
+# ══════════════════════════════════════════════════════════════════════════════
+# 6.7 FIREWALL
+# ══════════════════════════════════════════════════════════════════════════════
+# firewall_mode: samnet   = our table samnet-ports decides which ports are open
+#                external = UFW, firewalld or something else decides
+#                none     = nothing is filtered
+# NAT and forwarding for the VPN are the same in every mode (/etc/samnet/firewall.sh).
+
+readonly FW_PORTS_NAME="samnet-ports.nft"
+readonly FW_PORTS_FILE="/etc/$FW_PORTS_NAME"
+FW_KEEP_PORTS="yes"   # new ports table: keep ports open that programs listen on now
+
+# Rules on the input hook that only ban addresses or belong to a tool that opens
+# its own ports. They work next to our table and are no reason to stay out.
+readonly FW_NEUTRAL='f2b-|crowdsec|ts-input|docker|libvirt|kube-|samnet'
+
+# Prints the name of a firewall that already filters incoming traffic.
+fw_detect_external() {
+    if ufw status 2>/dev/null | grep -q "^Status: active"; then echo ufw; return; fi
+    if firewall-cmd --state &>/dev/null; then echo firewalld; return; fi
+    if iptables -w 5 -S INPUT 2>/dev/null | grep -viE -- "$FW_NEUTRAL" | grep -qE '^-A INPUT |^-P INPUT (DROP|REJECT)'; then echo iptables; return; fi
+    nft list ruleset 2>/dev/null | awk -v skip="$FW_NEUTRAL" '
+        /^table / { skip_table = (tolower($0) ~ skip) }
+        /^[ \t]*chain / { hook = 0; next }
+        /^[ \t]*type .* hook / { hook = (/hook input/ && !skip_table); if (hook && /policy drop/) hit = 1; next }
+        /^[ \t]*(\}|#|$)/ { next }
+        hook && tolower($0) !~ skip { hit = 1 }
+        END { if (hit) print "nftables" }'
 }
-table ip samnet-nat {
-    chain postrouting {
-        type nat hook postrouting priority 100; policy accept;
-        oifname "$wan_iface" masquerade
-    }
+
+get_firewall_mode() {
+    local mode; mode=$(db_get_config "firewall_mode" 2>/dev/null)
+    case "$mode" in samnet|external|none) echo "$mode"; return ;; esac
+    if [[ -s "$FW_PORTS_FILE" ]] || nft list table inet samnet-ports &>/dev/null; then echo samnet
+    elif [[ -n "$(fw_detect_external)" ]]; then echo external
+    else echo samnet; fi
 }
-table ip6 samnet-nat6 {
-    chain postrouting {
-        type nat hook postrouting priority 100; policy accept;
-        oifname "$wan_iface" masquerade
-    }
-}
-EOF
-    else
-        # External firewall mode (UFW/iptables) - only NAT rules for VPN, no filter
-        # UFW/Docker manage their own filtering, we just add masquerading for VPN traffic
-        cat > /etc/samnet/samnet.nft <<EOF
-# SamNet VPN NAT rules only (firewall managed externally)
-table ip samnet-nat {
-    chain postrouting {
-        type nat hook postrouting priority 100; policy accept;
-        oifname "$wan_iface" masquerade
-    }
-}
-table ip6 samnet-nat6 {
-    chain postrouting {
-        type nat hook postrouting priority 100; policy accept;
-        oifname "$wan_iface" masquerade
-    }
-}
-EOF
-    fi
-    
-    # ─── Add include to /etc/nftables.conf if not present (safe: preserves existing config) ───
-    local include_line='include "/etc/samnet/samnet.nft"'
-    if [[ -f /etc/nftables.conf ]]; then
-        if ! grep -qF "$include_line" /etc/nftables.conf; then
-            # Append include line to existing config
-            echo "" >> /etc/nftables.conf
-            echo "# SamNet-WG VPN rules (added by samnet installer)" >> /etc/nftables.conf
-            echo "$include_line" >> /etc/nftables.conf
-            log_info "Added SamNet include to /etc/nftables.conf"
+
+# Every port on which this server takes SSH connections. Never prints nothing.
+fw_ssh_ports() {
+    local bin pid=$$ ports
+    ports=$({
+        bin=$(command -v sshd || echo /usr/sbin/sshd)
+        if [[ -x "$bin" ]]; then
+            [[ -d /run/sshd ]] || mkdir -m 755 /run/sshd 2>/dev/null   # "sshd -T" needs it
+            "$bin" -T 2>/dev/null | awk '$1 == "port" { print $2 } $1 == "listenaddress" { n = split($2, a, ":"); print a[n] }'
         fi
-    else
-        # No existing nftables.conf - create minimal one with SamNet include only
-        # NOTE: We intentionally do NOT flush ruleset to avoid wiping any existing nft rules
-        log_warn "No /etc/nftables.conf found - creating minimal config"
-        cat > /etc/nftables.conf <<EOF
-#!/usr/sbin/nft -f
-# nftables configuration (created by SamNet-WG)
-# Add your custom rules here if needed
-
-# SamNet-WG VPN rules
-$include_line
-EOF
-        log_info "Created /etc/nftables.conf with SamNet include"
-    fi
-    
-    # Load our rules
-    if ! nft -f /etc/samnet/samnet.nft; then
-        log_error "Firewall failed, rolling back..."
-        nft -f "$backup" 2>/dev/null
-        rm -f "$backup"
-        return 1
-    fi
-    
-    rm -f "$backup"
-    
-    # ─── Step 2: Handle user ports table based on firewall mode ───
-    if [[ "$firewall_mode" == "samnet" ]]; then
-        # Only create samnet-ports if it doesn't exist (first install)
-        if ! nft list table inet samnet-ports &>/dev/null; then
-            create_samnet_ports_table "$port"
-        else
-            # Table exists - just ensure VPN port is current
-            update_vpn_port_rule "$port"
-        fi
-        # Load persisted rules if they exist
-        [[ -f /etc/samnet-ports.nft ]] && nft -f /etc/samnet-ports.nft 2>/dev/null || true
-    else
-        # If not in SamNet mode, ensure we remove our managed table so it doesn't block traffic
-        nft delete table inet samnet-ports 2>/dev/null || true
-    fi
-    
-    systemctl enable nftables 2>/dev/null || true
-    log_success "Firewall rules applied (mode: $firewall_mode)"
-    
-    # ─── Docker/iptables Compatibility ───────────────────────────────────────
-    # All rules tagged with --comment "samnet-wg" for safe removal
-    if command -v docker &>/dev/null || [[ -n "$(iptables -L FORWARD -n 2>/dev/null | grep DOCKER)" ]]; then
-        if iptables -L FORWARD -n 2>/dev/null | grep -q "DOCKER"; then
-            log_info "Docker detected - ensuring iptables compatibility..."
-            
-            # Remove any existing samnet-wg tagged rules first (idempotent)
-            while iptables -D FORWARD -i wg0 -o "$wan_iface" -j ACCEPT -m comment --comment "samnet-wg" 2>/dev/null; do :; done
-            while iptables -D FORWARD -i "$wan_iface" -o wg0 -m state --state ESTABLISHED,RELATED -j ACCEPT -m comment --comment "samnet-wg" 2>/dev/null; do :; done
-            
-            # Add rules WITH comment tags (safe for removal)
-            iptables -I FORWARD 1 -i wg0 -o "$wan_iface" -j ACCEPT -m comment --comment "samnet-wg"
-            iptables -I FORWARD 2 -i "$wan_iface" -o wg0 -m state --state ESTABLISHED,RELATED -j ACCEPT -m comment --comment "samnet-wg"
-            
-            # NAT rule with comment tag
-            while iptables -t nat -D POSTROUTING -s 10.0.0.0/8 -o "$wan_iface" -j MASQUERADE -m comment --comment "samnet-wg" 2>/dev/null; do :; done
-            iptables -t nat -A POSTROUTING -s 10.0.0.0/8 -o "$wan_iface" -j MASQUERADE -m comment --comment "samnet-wg"
-            
-            if ! command -v netfilter-persistent &>/dev/null; then
-                 log_info "Installing iptables-persistent..."
-                 export DEBIAN_FRONTEND=noninteractive
-                 apt-get update -qq &>/dev/null || true
-                 echo "iptables-persistent iptables-persistent/autosave_v4 boolean true" | debconf-set-selections
-                 echo "iptables-persistent iptables-persistent/autosave_v6 boolean true" | debconf-set-selections
-                 if ! apt-get install -y -qq iptables-persistent &>/dev/null; then
-                     log_warn "iptables-persistent install failed (non-fatal) - iptables rules may not persist across reboots"
-                 fi
-            fi
-            
-            command -v netfilter-persistent &>/dev/null && netfilter-persistent save >/dev/null 2>&1
-        fi
-    fi
-}
-
-
-# ─── User Ports Table Management ─────────────────────────────────────────────
-
-create_samnet_ports_table() {
-    local vpn_port="${1:-51820}"
-    
-    log_info "Creating firewall with secure defaults + service detection..."
-    
-    # Detect running services on common ports
-    local detected_ports=""
-    local common_ports="80 443 8080 8443 3000 9090 9100 3306 5432 6379 27017 25 587 993 995"
-    
-    for port in $common_ports; do
-        # Use ss filter instead of grep with non-portable \s
-        if ss -tlnH sport = ":$port" 2>/dev/null | grep -q .; then
-            detected_ports="$detected_ports $port"
-        fi
-    done
-    
-    # Build the dynamic port rules - but ASK USER FIRST
-    local port_rules=""
-    local approved_ports=""
-    
-    if [[ -n "$detected_ports" ]]; then
-        echo ""
-        log_warn "Auto-detected running services on ports:$detected_ports"
-        echo ""
-        echo "  ${T_CYAN}Detected services:${T_RESET}"
-        for port in $detected_ports; do
-            case $port in
-                80)   echo "    • Port 80 (HTTP)" ;;
-                443)  echo "    • Port 443 (HTTPS)" ;;
-                8080) echo "    • Port 8080 (Alt HTTP)" ;;
-                8443) echo "    • Port 8443 (Alt HTTPS)" ;;
-                3000) echo "    • Port 3000 (Grafana/Dev)" ;;
-                9090) echo "    • Port 9090 (Prometheus)" ;;
-                9100) echo "    • Port 9100 (Node Exporter)" ;;
-                3306) echo "    • Port 3306 (MySQL)" ;;
-                5432) echo "    • Port 5432 (PostgreSQL)" ;;
-                6379) echo "    • Port 6379 (Redis)" ;;
-                27017) echo "    • Port 27017 (MongoDB)" ;;
-                25)   echo "    • Port 25 (SMTP)" ;;
-                587)  echo "    • Port 587 (Mail Submission)" ;;
-                993)  echo "    • Port 993 (IMAPS)" ;;
-                995)  echo "    • Port 995 (POP3S)" ;;
-            esac
+        cat /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null | awk -F'[ \t=]+' '{ sub(/^[ \t]+/, "") } tolower($1) == "port" { print $2 }'
+        ss -Htlnp 2>/dev/null | awk '/"(sshd|dropbear)/ { n = split($4, a, ":"); print a[n] }'
+        ss -Htnp state established 2>/dev/null | awk '/"(sshd|dropbear)/ { n = split($3, a, ":"); print a[n] }'
+        systemctl is-active --quiet ssh.socket 2>/dev/null && systemctl show ssh.socket -p Listen --value 2>/dev/null | awk '{ n = split($1, a, ":"); print a[n] }'
+        ss -Htln 'sport = :22' 2>/dev/null | grep -q . && echo 22
+        # sudo drops SSH_CONNECTION, the login shell above it still has it.
+        while [[ "${pid:-0}" -gt 1 ]]; do
+            tr '\0' '\n' 2>/dev/null < "/proc/$pid/environ" | awk '/^SSH_CONNECTION=/ { print $4 }'
+            pid=$(awk '/^PPid:/ { print $2 }' "/proc/$pid/status" 2>/dev/null)
         done
-        echo ""
-        echo "  ${T_YELLOW}Opening these ports will allow external access.${T_RESET}"
-        read -r -p "  Open detected service ports? (yes/no) [default: no]: " open_detected
-        
-        if [[ "${open_detected,,}" == "yes" ]]; then
-            approved_ports="$detected_ports"
-            log_success "Approved:$approved_ports"
-        else
-            log_info "Skipped auto-detected ports (only SSH + VPN will be open)"
-        fi
-    fi
-    
-    # Build rules only for approved ports
-    for port in $approved_ports; do
-        case $port in
-            80)   port_rules="${port_rules}        tcp dport 80 accept comment \"http-detected\"\n" ;;
-            443)  port_rules="${port_rules}        tcp dport 443 accept comment \"https-detected\"\n" ;;
-            8080) port_rules="${port_rules}        tcp dport 8080 accept comment \"alt-http-detected\"\n" ;;
-            8443) port_rules="${port_rules}        tcp dport 8443 accept comment \"alt-https-detected\"\n" ;;
-            3000) port_rules="${port_rules}        tcp dport 3000 accept comment \"grafana-detected\"\n" ;;
-            9090) port_rules="${port_rules}        tcp dport 9090 accept comment \"prometheus-detected\"\n" ;;
-            9100) port_rules="${port_rules}        tcp dport 9100 accept comment \"node-exporter-detected\"\n" ;;
-            3306) port_rules="${port_rules}        tcp dport 3306 accept comment \"mysql-detected\"\n" ;;
-            5432) port_rules="${port_rules}        tcp dport 5432 accept comment \"postgres-detected\"\n" ;;
-            6379) port_rules="${port_rules}        tcp dport 6379 accept comment \"redis-detected\"\n" ;;
-            27017) port_rules="${port_rules}        tcp dport 27017 accept comment \"mongodb-detected\"\n" ;;
-            25)   port_rules="${port_rules}        tcp dport 25 accept comment \"smtp-detected\"\n" ;;
-            587)  port_rules="${port_rules}        tcp dport 587 accept comment \"submission-detected\"\n" ;;
-            993)  port_rules="${port_rules}        tcp dport 993 accept comment \"imaps-detected\"\n" ;;
-            995)  port_rules="${port_rules}        tcp dport 995 accept comment \"pop3s-detected\"\n" ;;
-        esac
-    done
+    } | grep -xE '[1-9][0-9]{0,4}' | awk '$1 <= 65535' | sort -nu)
+    echo "${ports:-22}"
+}
 
-    
-    # Using 'inet' family covers both IPv4 and IPv6
-    # Priority -10 ensures this runs before standard filter chains
-    nft -f - <<EOF
+get_ui_port() {
+    local port; port=$(db_get_config web_ui_port 2>/dev/null)
+    if valid_port "$port"; then echo "$port"; else echo 80; fi
+}
+
+# Ports the Web UI listens on. HTTPS always needs 80 (certificate, redirect) and 443.
+fw_ui_ports() {
+    [[ "$(db_get_config web_ui_enabled 2>/dev/null)" == "true" ]] || return 0
+    if [[ "$(db_get_config web_ui_mode)" == "https" ]]; then printf '80\n443\n'; else get_ui_port; fi
+}
+
+# "PORT PROTO PROGRAM" for programs that other machines can reach now and that
+# the base rules do not cover.
+fw_listeners() {
+    local skip; skip=" $( { fw_ssh_ports; fw_ui_ports; } | sed 's|$|/tcp|' | tr '\n' ' ')$(get_listen_port)/udp "
+    { wg show all listen-port 2>/dev/null | sed 's/^/WG /'; ss -Hlntup 2>/dev/null; } | awk -v skip="$skip" '
+        $1 == "WG" { wg[$3] = "wireguard-" $2; next }
+        {
+            proto = $1; addr = $5; n = split(addr, a, ":"); port = a[n]
+            sub(/:[^:]*$/, "", addr)
+            if (addr ~ /^127\./ || addr == "[::1]" || addr ~ /%lo$/ || addr ~ /^\[::ffff:127\./) next
+            prog = ""; if (match($0, /"[^"]+"/)) prog = substr($0, RSTART + 1, RLENGTH - 2)
+            if (prog == "" && proto == "udp") prog = wg[port]
+            if (prog == "docker-proxy") next     # published ports do not pass the input chain
+            if (port !~ /^[0-9]+$/ || index(skip, " " port "/" proto " ")) next
+            if (proto == "udp" && port ~ /^(68|546|5353|5355)$/) next     # base rules, mDNS
+            # High UDP ports are mostly sockets of clients (DNS, NTP). VPN programs use them too.
+            if (proto == "udp" && port >= 32768 && prog != "" && prog !~ /^(wireguard|tailscaled|netbird|zerotier|openvpn|mosh)/) next
+            if (!seen[port proto]++) print port, proto, (prog == "" ? "unknown" : prog)
+        }' | sort -n
+}
+
+# The user's own rules, one per line, from the live table or else the saved file.
+fw_user_rules() {
+    { nft list chain inet samnet-ports input 2>/dev/null || cat "$FW_PORTS_FILE" 2>/dev/null; } | awk '
+        { gsub(/^[ \t]+|[ \t;]+$/, "") }
+        part != "" { $0 = part " " $0; part = "" }
+        !/^(table|chain|delete)/ && /\{/ && !/\}/ { part = $0; next }      # a long set goes over several lines
+        /^(table|chain|delete|type|\}|#|$)/ { next }
+        /comment "(allow-loopback|allow-return-traffic|vpn-clients|docker-bridge|docker-custom-networks|icmp|icmpv6|dhcp-client|dhcpv6-client|wireguard-vpn|sshd-port|web-ui|tailscale)"$/ { next }
+        /^(ip protocol icmp|ip6 nexthdr (ipv6-icmp|icmpv6)) accept$/ { next }
+        /^tcp dport 22 accept comment "ssh"$/ { next }                      # old versions always added it
+        !seen[$0]++'
+}
+
+# The complete ports table. The user's rules come on stdin. This is the only place
+# that writes it, so that no preset or wizard can forget a rule the server needs.
+fw_ports_ruleset() {
+    local rules port; rules=$(cat)
+    cat <<NFT
+table inet samnet-ports {}
+delete table inet samnet-ports
 table inet samnet-ports {
     chain input {
         type filter hook input priority -10; policy drop;
-        
-        # Core System Rules
         iifname "lo" accept comment "allow-loopback"
         ct state established,related accept comment "allow-return-traffic"
-        
-        # Docker Compatibility - allow all traffic from Docker bridges
+$(grep -E '(^|[[:space:]])(drop|reject)([[:space:]]|$)' <<< "$rules")
+        iifname "wg0" accept comment "vpn-clients"
+        iifname "tailscale0" accept comment "tailscale"
         iifname "docker0" accept comment "docker-bridge"
         iifname "br-*" accept comment "docker-custom-networks"
-        
-        # Protocols
-        ip protocol icmp accept
-        ip6 nexthdr icmpv6 accept
-        
-        # Required Ports
-        udp dport $vpn_port accept comment "wireguard-vpn"
-        tcp dport 22 accept comment "ssh"
-$(echo -e "$port_rules")
+        meta l4proto icmp accept comment "icmp"
+        meta l4proto ipv6-icmp accept comment "icmpv6"
+        udp sport 67 udp dport 68 accept comment "dhcp-client"
+        udp dport 546 accept comment "dhcpv6-client"
+        udp dport $(get_listen_port) accept comment "wireguard-vpn"
+$(fw_ssh_ports | sed 's/.*/        tcp dport & accept comment "sshd-port"/')
+$(fw_ui_ports | sed 's/.*/        tcp dport & accept comment "web-ui"/')
+$(grep -vE '(^|[[:space:]])(drop|reject)([[:space:]]|$)' <<< "$rules")
     }
 }
-EOF
-    
-    persist_samnet_ports
-    
-    local count=$(echo "$approved_ports" | wc -w)
-    log_success "Firewall created: SSH + VPN + Docker + $count approved services"
+NFT
 }
 
-update_vpn_port_rule() {
-    local new_port="$1"
-    
-    # Remove old VPN port rule if exists
-    local old_handle=$(nft -a list chain inet samnet-ports input 2>/dev/null | \
-                       grep 'comment "wireguard-vpn"' | grep -oP 'handle \K[0-9]+')
-    [[ -n "$old_handle" ]] && nft delete rule inet samnet-ports input handle "$old_handle" 2>/dev/null
-    
-    # Add new VPN port rule at the beginning (after icmp)
-    nft insert rule inet samnet-ports input udp dport "$new_port" accept comment '"wireguard-vpn"' 2>/dev/null || true
-    persist_samnet_ports
+# Save and load the ports table. The user's rules come on stdin. The old table
+# stays in place when nft does not accept the new one.
+fw_ports_commit() {
+    local tmp err; tmp=$(mktemp /etc/.samnet-ports.XXXXXX) || { log_error "Cannot write to /etc"; return 1; }
+    chmod 600 "$tmp"
+    fw_ports_ruleset | grep -v '^[[:space:]]*$' > "$tmp"
+    if ! err=$(nft -f "$tmp" 2>&1); then
+        rm -f "${tmp:?}"
+        log_error "nft refused the port rules, nothing was changed: $(grep -m1 Error <<< "$err")"
+        return 1
+    fi
+    mv -f "$tmp" "$FW_PORTS_FILE" || { rm -f "${tmp:?}"; log_error "Cannot save $FW_PORTS_FILE. The rules are lost at the next restart."; return 1; }
 }
 
-persist_samnet_ports() {
-    nft list table inet samnet-ports > /etc/samnet-ports.nft 2>/dev/null || true
-    chmod 600 /etc/samnet-ports.nft 2>/dev/null || true
+# Used by wg-quick (PostUp/PostDown), our systemd units and apply_firewall.
+write_fw_script() {
+    local tmp mode; mode=$(get_firewall_mode)
+    mkdir -p /etc/samnet && tmp=$(mktemp /etc/samnet/.fw.XXXXXX) || { log_error "Cannot write to /etc/samnet"; return 1; }
+    {
+        printf '#!/bin/bash\n# Generated by samnet.sh v%s, changes are lost.\nMODE="%s"\n' "$SAMNET_VERSION" "$mode"
+        cat <<'FW'
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+NAT=/etc/samnet/samnet.nft
+PORTS=/etc/samnet-ports.nft
+rc=0
+fail() { echo "samnet firewall: $1" >&2; rc=1; }
+ipt() { iptables -w 10 "$@" -m comment --comment samnet-wg -j ACCEPT 2>/dev/null; }
+
+case "${1:-}" in
+up)
+    [ "$(cat /proc/sys/net/ipv4/ip_forward)" = 1 ] || echo 1 2>/dev/null > /proc/sys/net/ipv4/ip_forward || fail "cannot turn on IPv4 forwarding"
+    net=$(awk -F= 'tolower($1) ~ /^[ \t]*address[ \t]*$/ { split($2, a, ","); gsub(/[ \t\r]/, "", a[1]); print a[1]; exit }' /etc/wireguard/wg0.conf)
+    # The first rule needs kernel 5.7, the second one also works before that.
+    cat > "$NAT.new" <<NFT
+table ip samnet-nat {}
+delete table ip samnet-nat
+table ip samnet-nat {
+    chain postrouting {
+        type nat hook postrouting priority 100; policy accept;
+        iifname "wg0" oifname != "wg0" masquerade
+        ip saddr $net oifname != "wg0" masquerade
+    }
+}
+NFT
+    if nft -f "$NAT.new"; then mv -f "$NAT.new" "$NAT"; else fail "NAT rules were refused, VPN clients have no internet"; fi
+    if [ "$MODE" = samnet ] && [ -s "$PORTS" ]; then nft -f "$PORTS" || fail "$PORTS was refused"; fi
+    # Docker, UFW and others drop forwarded packets in iptables, so the VPN is allowed there.
+    if command -v iptables >/dev/null 2>&1; then
+        ipt -C FORWARD -i wg0 || ipt -I FORWARD -i wg0 || fail "iptables refused the rule for traffic from wg0"
+        ipt -C FORWARD -o wg0 -m conntrack --ctstate ESTABLISHED,RELATED ||
+            ipt -I FORWARD -o wg0 -m conntrack --ctstate ESTABLISHED,RELATED || fail "iptables refused the rule for traffic to wg0"
+    fi
+    ;;
+down)
+    # The ports table stays: it protects the server, not only the VPN.
+    nft delete table ip samnet-nat 2>/dev/null
+    while ipt -D FORWARD -i wg0; do :; done
+    while ipt -D FORWARD -o wg0 -m conntrack --ctstate ESTABLISHED,RELATED; do :; done
+    ;;
+sync)
+    # The API could not change wg0 itself, or changed the subnet. First remove the
+    # trigger, so that a change during this run starts another one.
+    rm -f /etc/wireguard/.reload_trigger
+    exec 9>>/etc/wireguard/.samnet.lock && flock -w 30 9 || { echo "samnet: another operation is still running" >&2; exit 1; }
+    wg show wg0 >/dev/null 2>&1 || exit 0
+    wg syncconf wg0 <(wg-quick strip wg0) || fail "wg0.conf was refused"
+    exec 9>&-
+    "$0" up || rc=1
+    ;;
+*) echo "Usage: $0 up|down|sync"; exit 2 ;;
+esac
+exit $rc
+FW
+    } > "$tmp" && chmod 700 "$tmp" && mv -f "$tmp" "$FW_UP_SCRIPT" || { rm -f "${tmp:?}"; log_error "Cannot write $FW_UP_SCRIPT"; return 1; }
+    # SELinux: wg-quick may only start programs with this label.
+    if command -v chcon &>/dev/null && selinuxenabled 2>/dev/null; then chcon -t bin_t "$FW_UP_SCRIPT" 2>/dev/null; fi
+    return 0
 }
 
+# Things v1.0.4 and older left behind.
+fw_remove_legacy() {
+    local line conf=/etc/nftables.conf
+    nft delete table inet samnet-filter 2>/dev/null
+    nft delete table ip6 samnet-nat6 2>/dev/null
+    if iptables -w 5 -S FORWARD 2>/dev/null | grep -q -- '--comment "\?samnet-wg.*-m state\|-m state.*samnet-wg'; then
+        iptables -w 5 -S FORWARD | grep samnet-wg | while read -r line; do
+            # shellcheck disable=SC2086
+            iptables -w 5 -D ${line#-A } 2>/dev/null
+        done
+    fi
+    iptables -w 5 -t nat -S POSTROUTING 2>/dev/null | grep samnet-wg | while read -r line; do
+        # shellcheck disable=SC2086
+        iptables -w 5 -t nat -D ${line#-A } 2>/dev/null
+    done
+    [[ -f /etc/iptables/rules.v4 ]] && sed -i '/^-A .*samnet-wg/d' /etc/iptables/rules.v4
+    if grep -qsF 'include "/etc/samnet/samnet.nft"' "$conf"; then
+        cp -p "$conf" "$conf.samnet.bak"
+        sed -i -e '\|^include "/etc/samnet/samnet.nft"|d' -e '/^# SamNet-WG VPN rules/d' "$conf"
+        # Old versions also turned nftables.service on. Its stock file only empties
+        # all rules (UFW, Docker), so turn it off again unless it holds real rules.
+        if ! sed 's/#.*//' "$conf" | grep -vE '^[[:space:]]*(flush ruleset|table .*|chain .*|type .*|\}|)[[:space:]]*$' | grep -q .; then
+            systemctl disable nftables >/dev/null 2>&1
+        fi
+    fi
+    if [[ -f /etc/docker/daemon.json.bak && "$(tr -d ' \n' < /etc/docker/daemon.json 2>/dev/null)" == '{"dns":["8.8.8.8","1.1.1.1"]}' ]]; then
+        log_warn "An older SamNet version replaced /etc/docker/daemon.json. Your own file is /etc/docker/daemon.json.bak; copy it back and restart Docker."
+    fi
+    return 0
+}
+
+# Open the VPN port in the firewall that the user runs.
+fw_open_external() {
+    local port fw ui; port=$(get_listen_port); fw=$(fw_detect_external)
+    case "$fw" in
+        ufw)
+            if ufw allow "$port/udp" comment 'samnet-wg' >/dev/null 2>&1; then log_success "UFW: opened $port/udp for the VPN"
+            else log_warn "UFW did not accept the rule. Run: ufw allow $port/udp"; fi
+            log_info "To let VPN clients reach services on this server: ufw allow in on wg0"
+            for ui in $(fw_ui_ports); do log_info "To reach the Web UI from outside the VPN: ufw allow $ui/tcp"; done
+            ;;
+        firewalld)
+            if firewall-cmd -q --permanent --add-port="$port/udp" && firewall-cmd -q --add-port="$port/udp" &&
+               firewall-cmd -q --permanent --zone=trusted --change-interface=wg0 && firewall-cmd -q --zone=trusted --change-interface=wg0; then
+                log_success "firewalld: opened $port/udp and put wg0 in the zone 'trusted'"
+            else
+                log_warn "firewalld did not accept the rules. Open UDP port $port and put wg0 in the zone 'trusted' by hand."
+            fi
+            for ui in $(fw_ui_ports); do log_info "To reach the Web UI from outside the VPN: firewall-cmd --permanent --add-port=$ui/tcp; firewall-cmd --reload"; done
+            ;;
+        *) log_info "Open UDP port $port in your own firewall${fw:+ ($fw)}, or clients cannot connect." ;;
+    esac
+}
+
+# Bring every firewall rule in line with the settings. Never asks anything and
+# never closes a port that a user opened.
+apply_firewall() {
+    local mode rules port proto prog
+    if ! command -v nft &>/dev/null; then log_error "nftables is not installed (command 'nft')."; return 1; fi
+    if [[ ! -f "$WG_CONF" ]]; then log_error "$WG_CONF does not exist yet. Run the install first."; return 1; fi
+    mode=$(get_firewall_mode)
+    write_fw_script || return 1
+    fw_remove_legacy
+    printf '# VPN clients reach the internet through this server\nnet.ipv4.ip_forward = 1\n' > /etc/sysctl.d/99-samnet.conf
+
+    if [[ "$mode" == "samnet" ]]; then
+        rules=$(fw_user_rules)
+        if [[ ! -s "$FW_PORTS_FILE" && "$FW_KEEP_PORTS" == "yes" ]] && ! nft list table inet samnet-ports &>/dev/null; then
+            while read -r port proto prog; do
+                [[ -n "$port" ]] || continue
+                rules+="$proto dport $port accept comment \"${prog//[^A-Za-z0-9._-]/}\""$'\n'
+                log_info "Port $port/$proto stays open ($prog uses it)"
+            done < <(fw_listeners)
+        fi
+        fw_ports_commit <<< "$rules" || return 1
+    else
+        nft delete table inet samnet-ports 2>/dev/null
+        rm -f "$FW_PORTS_FILE"
+    fi
+    if ! "$FW_UP_SCRIPT" up; then
+        log_error "Not all VPN rules could be loaded (see the lines above)."
+        return 1
+    fi
+    [[ "$mode" == "external" ]] && fw_open_external
+    if [[ "$mode" == "samnet" ]]; then
+        [[ -z "$(fw_detect_external)" ]] || log_warn "Another firewall ($(fw_detect_external)) filters too. A port must be open in both."
+        log_success "Firewall active. SSH: $(fw_ssh_ports | tr '\n' ' ')VPN: $(get_listen_port)/udp"
+    else
+        log_success "VPN routing active (firewall mode: $mode)"
+    fi
+    return 0
+}
+
+fw_require_samnet_mode() {
+    local mode; mode=$(get_firewall_mode)
+    if [[ "$mode" != "samnet" ]]; then
+        log_error "Ports are not managed here (firewall mode: $mode). Use your own firewall tool, or change the mode."
+        return 1
+    fi
+}
+
+# add_firewall_port PORT [tcp|udp] [LABEL]
 add_firewall_port() {
-    local port="$1"
-    local proto="${2:-tcp}"
-    local label="${3:-user-defined}"
-    
-    # Validate port
-    if ! [[ "$port" =~ ^[0-9]+$ ]] || [[ "$port" -lt 1 ]] || [[ "$port" -gt 65535 ]]; then
-        log_error "Invalid port number: $port"
-        return 1
-    fi
-    
-    # Validate protocol
-    if [[ "$proto" != "tcp" && "$proto" != "udp" ]]; then
-        log_error "Invalid protocol: $proto (must be tcp or udp)"
-        return 1
-    fi
-    
-    # Check firewall mode
-    local firewall_mode=$(db_get_config "firewall_mode")
-    if [[ "$firewall_mode" != "samnet" ]]; then
-        log_error "Cannot add ports - firewall is in '$firewall_mode' mode"
-        log_info "Change to 'samnet' mode or use your external firewall tool"
-        return 1
-    fi
-    
-    # Ensure table exists
-    if ! nft list table inet samnet-ports &>/dev/null; then
-        log_error "Ports table doesn't exist. Run install first."
-        return 1
-    fi
-    
-    # Check if already exists
-    if nft list chain inet samnet-ports input 2>/dev/null | grep -q "$proto dport $port "; then
-        log_warn "Port $port/$proto is already open"
-        return 0
-    fi
-    
-    # Add rule
-    nft add rule inet samnet-ports input "$proto" dport "$port" accept comment "\"$label\""
-    persist_samnet_ports
-    
-    log_success "Opened port $port/$proto ($label)"
+    local port="$1" proto="${2:-tcp}" label rules
+    if ! valid_port "$port"; then log_error "Invalid port number: $port (1-65535)"; return 1; fi
+    if [[ "$proto" != "tcp" && "$proto" != "udp" ]]; then log_error "Invalid protocol: $proto (tcp or udp)"; return 1; fi
+    fw_require_samnet_mode || return 1
+    if fw_port_line "$port" "$proto" | grep -q .; then log_warn "Port $port/$proto is already open"; return 0; fi
+    label="${3:-user-defined}"; label="${label#user: }"; label="${label//[^A-Za-z0-9 ._:-]/}"; label="${label:0:40}"
+    rules=$(fw_user_rules)
+    # "user:" keeps the label apart from the names of the fixed rules.
+    fw_ports_commit <<< "$rules"$'\n'"$proto dport $port accept comment \"user: ${label:-user-defined}\"" || return 1
+    log_success "Opened port $port/$proto (${label:-user-defined})"
 }
+
+# The live rules that open exactly this port to everybody.
+fw_port_line() { nft list chain inet samnet-ports input 2>/dev/null | grep -E "^[[:space:]]*$2 dport $1 accept( |\$)"; }
 
 remove_firewall_port() {
-    local port="$1"
-    local proto="${2:-tcp}"
-    
-    local vpn_port=$(db_get_config "listen_port")
-    vpn_port="${vpn_port:-51820}"
-    
-    # Prevent removing VPN port
-    if [[ "$port" == "$vpn_port" && "$proto" == "udp" ]]; then
-        log_error "Cannot remove VPN port - this would break WireGuard"
-        return 1
-    fi
-    
-    # Prevent removing SSH (with warning)
-    if [[ "$port" == "22" && "$proto" == "tcp" ]]; then
-        log_warn "Removing SSH port 22 - make sure you have alternative access!"
-    fi
-    
-    # Find and remove rule by handle
-    local handle=$(nft -a list chain inet samnet-ports input 2>/dev/null | \
-                   grep "$proto dport $port " | grep -oP 'handle \K[0-9]+' | head -1)
-    
-    if [[ -z "$handle" ]]; then
-        log_warn "Port $port/$proto not found in firewall rules"
-        return 1
-    fi
-    
-    nft delete rule inet samnet-ports input handle "$handle"
-    persist_samnet_ports
-    
+    local port="$1" proto="${2:-tcp}" rules other
+    if ! valid_port "$port"; then log_error "Invalid port number: $port (1-65535)"; return 1; fi
+    if [[ "$proto" != "tcp" && "$proto" != "udp" ]]; then log_error "Invalid protocol: $proto (tcp or udp)"; return 1; fi
+    fw_require_samnet_mode || return 1
+    case "$(fw_port_line "$port" "$proto")" in
+        *'"wireguard-vpn"'*) log_error "$port/$proto is the VPN port. Without it no client can connect."; return 1 ;;
+        *'"sshd-port"'*) log_error "SSH listens on $port/$proto. It stays open so that you cannot lock yourself out."; return 1 ;;
+        *'"web-ui"'*) log_error "The Web UI uses $port/$proto. Turn off the Web UI to close it."; return 1 ;;
+    esac
+    rules=$(fw_user_rules)
+    fw_ports_commit <<< "$(grep -vE "^$proto dport $port accept( |\$)" <<< "$rules")" || return 1
+    if [[ -n "$(fw_port_line "$port" "$proto")" ]]; then log_error "Port $port/$proto is still open."; return 1; fi
+    other=$(fw_user_rules | grep accept | grep -E "^(${proto} |.* ${proto} )dport" | sed 's/ comment ".*//' | grep -E "[^0-9]$port([^0-9]|\$)" | head -n 1)
+    if [[ -n "$other" ]]; then log_warn "One of your own rules still mentions $port: $other"; return 1; fi
+    if [[ "$rules" == "$(fw_user_rules)" ]]; then log_warn "Port $port/$proto was not open"; return 1; fi
     log_success "Closed port $port/$proto"
-}
-
-list_firewall_ports() {
-    local firewall_mode=$(db_get_config "firewall_mode")
-    
-    if [[ "$firewall_mode" != "samnet" ]]; then
-        echo "Firewall mode: $firewall_mode (ports managed externally)"
-        return 0
-    fi
-    
-    if ! nft list table inet samnet-ports &>/dev/null; then
-        echo "No ports table found"
-        return 1
-    fi
-    
-    # Parse and display ports
-    nft list chain inet samnet-ports input 2>/dev/null | \
-        grep -E "(tcp|udp) dport" | \
-        sed 's/.*\(tcp\|udp\) dport \([0-9]*\).*/\2\/\1/' | \
-        while read port_proto; do
-            local comment=$(nft list chain inet samnet-ports input 2>/dev/null | \
-                           grep "$port_proto" | grep -oP 'comment "\K[^"]+' || echo "")
-            echo "$port_proto  $comment"
-        done
 }
 
 # ══════════════════════════════════════════════════════════════════════════════
 # 7. INSTALLATION ENGINE
 # ══════════════════════════════════════════════════════════════════════════════
 
+# True when another program than our wg0 uses a UDP port.
+vpn_port_busy() {
+    [[ "$(wg show wg0 listen-port 2>/dev/null)" == "$1" ]] && return 1
+    ss -Hlun "sport = :$1" 2>/dev/null | grep -q .
+}
+
+# Name of the program on a UDP port. Kernel WireGuard shows no program.
+udp_port_holder() {
+    local iface
+    iface=$(wg show all listen-port 2>/dev/null | awk -v p="$1" '$2 == p { print $1; exit }')
+    if [[ -n "$iface" ]]; then echo "the WireGuard interface $iface"; return; fi
+    ss -Hlunp "sport = :$1" 2>/dev/null | sed -n '1s/.*users:(("\([^"]*\)".*/\1/p' | grep . || echo "another program"
+}
+
+# subnet_conflict CIDR: prints the network of this server that overlaps with it.
+subnet_conflict() {
+    local net start size other dev bits o_start o_size
+    net=$(subnet_network "$1") || return 0
+    start=$(ip2int "${net%/*}"); size=$((1 << (32 - ${net#*/})))
+    while read -r other dev; do
+        [[ "$dev" != "wg0" && "$other" =~ ^[0-9.]+(/[0-9]+)?$ ]] || continue
+        bits="${other#*/}"; [[ "$other" == */* ]] || bits=32
+        o_start=$(ip2int "${other%/*}"); o_size=$((1 << (32 - bits)))
+        if (( start < o_start + o_size && o_start < start + size )); then echo "$other ($dev)"; return 0; fi
+    done < <(ip -4 route show table all type unicast 2>/dev/null | awk '$1 != "default" { for (i = 2; i < NF; i++) if ($i == "dev") print $1, $(i + 1) }')
+}
+
+# Checks that change nothing. A failure here means: nothing was touched.
 run_preflight_checks() {
-    log_info "Running pre-flight checks..."
-    local failed=0
-    
-    # 1. Port Availability Checks (Fast)
-    if ss -tuln 2>/dev/null | grep -q ":80 " && [[ "$(db_get_config web_ui_enabled)" == "true" ]]; then
-        log_warn "Port 80 in use (Web UI might fail)"
+    log_info "Checking this server..."
+    if [[ ! -d /run/systemd/system ]]; then
+        log_error "This system does not run systemd. SamNet-WG needs it to start WireGuard."
+        return 1
     fi
-    if ss -tuln 2>/dev/null | grep -q ":8080 "; then
-        log_warn "Port 8080 in use"
+    if [[ -z "$(os_family)" ]]; then
+        log_error "This Linux distribution is not supported. SamNet-WG needs a Debian, Ubuntu, RHEL, Rocky, Alma, CentOS or Fedora system."
+        return 1
     fi
-    
-    # 2. Internet Connectivity (Ultra Fast)
-    # Strategy: Ping first (sub-second usually), fallback to HTTP head check
-    local connected=false
-    
-    if ping -c 1 -W 1 8.8.8.8 &>/dev/null || ping -c 1 -W 1 1.1.1.1 &>/dev/null; then
-        connected=true
-    elif curl -s --head --connect-timeout 2 https://1.1.1.1 &>/dev/null; then
-        connected=true
+    modprobe wireguard 2>/dev/null
+    if ! wg_is_up; then
+        if ip link show wg0 &>/dev/null && [[ ! -f "$WG_CONF" ]]; then
+            log_error "Another program already uses the interface name wg0, and there is no $WG_CONF. Remove or rename that interface first."
+            return 1
+        fi
+        ip link del samnet-test 2>/dev/null
+        if ! ip link add samnet-test type wireguard 2>/dev/null; then
+            log_error "This kernel ($(uname -r)) has no WireGuard support. Update the kernel. On OpenVZ or LXC servers, ask your provider."
+            return 1
+        fi
+        ip link del samnet-test
     fi
-    
-    if [[ "$connected" == "false" ]]; then
-         log_warn "No internet connectivity detected (or blocked)"
+    if wg_is_up && [[ ! -f "$WG_CONF" ]]; then
+        log_error "wg0 is running, but there is no $WG_CONF. Another program made it (for example Docker or NetworkManager). Stop it there first."
+        return 1
     fi
-    
-    # 3. Kernel Modules
-    if ! modprobe wireguard 2>/dev/null; then
-         # Try to see if it's built-in
-         if [[ ! -d /sys/module/wireguard ]]; then
-             log_warn "WireGuard kernel module not loaded (will attempt to install)"
-         fi
+    check_handmade_conf || return 1
+    if (( $(df -Pk /var 2>/dev/null | awk 'NR == 2 { print $4 }') < 2000000 )); then
+        log_warn "Less than 2 GB free on /var. The API and Web UI may not fit."
     fi
-
-    log_success "Pre-flight checks passed"
-    return 0
+    log_success "This server can run SamNet-WG"
 }
 
-# Optimized IP Detection (Fast & Robust)
+is_public_ipv4() {
+    valid_ipv4 "$1" && [[ ! "$1" =~ ^(0|10|127|22[4-9]|23[0-9]|24[0-9]|25[0-5])\.|^192\.168\.|^169\.254\.|^172\.(1[6-9]|2[0-9]|3[01])\.|^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\. ]]
+}
+
+# Prints the public IPv4 address. When it cannot be found, prints the LAN address
+# (if any) and returns 1, so callers can show it but should not save it.
 detect_public_ip() {
-    local ip=""
-    # Parallel-ish attempt with fast failovers
-    ip=$(curl -s --connect-timeout 2 http://ifconfig.me)
-    [[ -z "$ip" ]] && ip=$(curl -s --connect-timeout 2 https://api.ipify.org)
-    [[ -z "$ip" ]] && ip=$(curl -s --connect-timeout 2 https://icanhazip.com)
-    
-    # Validation
-    if [[ "$ip" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; then
-        echo "$ip"
-    else
-        # Fallback: Use local interface IP (Robustness for partial connectivity)
-        local local_ip=$(ip route get 8.8.8.8 2>/dev/null | awk '{print $7; exit}')
-        if [[ "$local_ip" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; then
-            # log_warn "Using local IP as fallback" >&2
-            echo "$local_ip"
-        else
-            echo ""
-        fi
-    fi
+    local ip url
+    for url in https://api.ipify.org https://icanhazip.com https://ifconfig.me/ip; do
+        ip=$(curl -4 -fsS --connect-timeout 2 --max-time 5 "$url" 2>/dev/null | tr -d '[:space:]')
+        if is_public_ipv4 "$ip"; then echo "$ip"; return 0; fi
+    done
+    ip=$(ip -4 route get 8.8.8.8 2>/dev/null | grep -oP 'src \K[0-9.]+' | head -1)
+    [[ -n "$ip" ]] && echo "$ip"
+    is_public_ipv4 "$ip"
 }
 
-do_install() {
-    check_root
-    
-    # S0014: Prevent concurrent installer runs
-    local install_lock="/var/run/samnet-install.lock"
-    if [[ -f "$install_lock" ]]; then
-        local pid=$(cat "$install_lock")
-        if kill -0 "$pid" 2>/dev/null; then
-            exit_with_error "Another instance of SamNet installer (PID $pid) is already running."
-        fi
+# ─── System integration ───────────────────────────────────────────────────────
+
+# Units and jobs that belong to this version. Safe to run at any time, asks
+# nothing. Also brings installations of older versions up to date.
+ensure_system_integration() {
+    [[ -f "$WG_CONF" ]] && wg_conf_is_ours || return 0
+    local rc=0 old
+    old=$(cat "$FW_UP_SCRIPT" 2>/dev/null)
+    write_fw_script || return 1
+    if ! grep -qF "PostUp = $FW_UP_SCRIPT up" "$WG_CONF"; then
+        write_wg_conf || { log_error "wg0.conf could not be updated: $PEER_ERR"; rc=1; }
     fi
-    echo $$ > "$install_lock"
-    trap 'rm -f "$install_lock"' EXIT
-    
-    run_preflight_checks || { log_error "Critical pre-flight checks failed"; rm -f "$install_lock"; return 1; }
-    
-    # Transaction pattern: track stages for rollback
-    export INSTALL_STAGE="init"
-    trap 'rollback_install "$INSTALL_STAGE"' ERR
-    
-    if [[ "$INTERACTIVE" == true ]]; then
-        ensure_db_init  # Initialize DB before wizard to prevent sqlite errors
-        if ! run_install_wizard; then
-            log_info "Installation cancelled by user."
-            return 0
-        fi
-    else
-        log_info "Zero-Touch Installation..."
-        ensure_db_init
-        
-        local detected_ip=$(detect_public_ip)
-        [[ -n "$detected_ip" ]] && db_set_config "wan_ip" "$detected_ip"
-        db_set_config "listen_port" "51820"
-        db_set_config "subnet_cidr" "10.100.0.0/24"
-        
-        # Smart firewall detection for zero-touch mode
-        # If existing firewall detected, use external mode to avoid conflicts
-        local detected_firewall="none"
-        
-        # Check for UFW
-        if command -v ufw &>/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
-            detected_firewall="ufw"
-        # Check for iptables with non-default rules (more than just ACCEPT policies)
-        elif iptables -L INPUT -n 2>/dev/null | grep -qE "^(DROP|REJECT|ACCEPT.*dpt:)"; then
-            detected_firewall="iptables"
-        # Check for nftables with existing filter tables (excluding samnet's own)
-        elif nft list tables 2>/dev/null | grep -qE "filter|firewall" && ! nft list tables 2>/dev/null | grep -q "samnet"; then
-            detected_firewall="nftables"
-        fi
-        
-        if [[ "$detected_firewall" != "none" ]]; then
-            log_info "Detected existing firewall: $detected_firewall - using external mode"
-            db_set_config "firewall_mode" "external"
-        else
-            log_info "No existing firewall detected - using SamNet managed mode"
-            db_set_config "firewall_mode" "samnet"
-        fi
-    fi
-    
-    # Get Web UI preference
-    local web_ui_enabled=$(db_get_config "web_ui_enabled")
-    [[ -z "$web_ui_enabled" ]] && web_ui_enabled="false"
-    
-    ensure_dependencies "$web_ui_enabled"
-    ensure_db_init
-    
-    log_info "Installing system files..."
-    INSTALL_STAGE="files"
-    mkdir -p "$INSTALL_DIR"
-    cp -f "$0" "$INSTALL_DIR/samnet" && chmod +x "$INSTALL_DIR/samnet"
-    ln -sf "$INSTALL_DIR/samnet" /usr/local/bin/samnet
-    
-    INSTALL_STAGE="wireguard"
-    gen_server_keys
-    write_wg_conf
-    
-    INSTALL_STAGE="firewall"
-    apply_firewall
-    
-    # Deploy Docker stack (API/DB are now core dependencies for headless mode)
-    # Deploy Docker stack (API/DB are now core dependencies for headless mode)
-    if [[ -d "$DIR/services" ]]; then
-        INSTALL_STAGE="docker"
-        log_info "Deploying Backend Stack (Headless)..."
-        # Only copy if source and destination are different
-        if [[ "$(realpath "$DIR/services")" != "$(realpath "$INSTALL_DIR/services")" ]]; then
-            cp -r "$DIR/services" "$INSTALL_DIR/"
-        fi
-        
-        # Create database directory for API container (user 1000:1000 = samnet)
-        log_info "Setting up database directory..."
-        mkdir -p /var/lib/samnet-wg
-        chown -R 1000:1000 /var/lib/samnet-wg
-        chmod 750 /var/lib/samnet-wg
-        
-        # Fix DNS for Docker builds (Docker uses its own DNS, not host's)
-        # Fix DNS for Docker builds (Docker uses its own DNS, not host's)
-        # We explicitly check for reliable resolvers (8.8.8.8 or 1.1.1.1)
-        # If not found, we BACKUP existing config and FORCE our working config.
-        # This fixes the common "lookup registry-1.docker.io: i/o timeout" error.
-        log_info "Configuring Docker DNS for reliable builds..."
-        mkdir -p /etc/docker
-        
-        local update_dns=false
-        if [[ ! -f /etc/docker/daemon.json ]]; then
-            update_dns=true
-        elif ! grep -qE "8\.8\.8\.8|1\.1\.1\.1" /etc/docker/daemon.json; then
-            log_warn "Existing Docker DNS config may be unreliable. Overwriting..."
-            cp /etc/docker/daemon.json /etc/docker/daemon.json.bak
-            update_dns=true
-        fi
-        
-        if [[ "$update_dns" == "true" ]]; then
-            echo '{"dns": ["8.8.8.8", "1.1.1.1"]}' > /etc/docker/daemon.json
-            systemctl restart docker 2>/dev/null || true
-            sleep 3 # Give it a moment to bind
-        fi
-        
-        # Wait for Docker to be ready (up to 30 seconds)
-        local docker_wait=0
-        while ! docker info &>/dev/null; do
-            sleep 2
-            ((docker_wait+=2))
-            if [[ $docker_wait -ge 30 ]]; then
-                log_warn "Docker daemon slow to restart, continuing anyway..."
-                break
-            fi
-        done
-        log_success "Docker daemon ready"
-        
-        if [[ -f "$INSTALL_DIR/services/docker-compose.yml" ]]; then
-            # OPTIMIZATION: Prepare UI build artifacts if Web UI is enabled
-            if [[ "$(db_get_config web_ui_enabled)" == "true" ]]; then
-                local ui_dir="$INSTALL_DIR/services/ui"
-                
-                # 1. Ensure .dockerignore exists (speeds up build context)
-                if [[ ! -f "$ui_dir/.dockerignore" ]]; then
-                    log_info "Creating UI build optimizations..."
-                    cat > "$ui_dir/.dockerignore" <<EOF
-node_modules
-.git
-.gitignore
-dist
-coverage
-npm-debug.log
-EOF
-                fi
-                
-                # 2. Generate package-lock.json if missing (speeds up npm install)
-                if [[ ! -f "$ui_dir/package-lock.json" ]]; then
-                    log_info "Generating npm lockfile (using host network for speed)..."
-                    # Use --network host to bypass Docker bridge DNS issues
-                    if docker run --rm --network host -v "$ui_dir:/app" -w /app node:18-alpine npm install --package-lock-only; then
-                        log_success "Lockfile generated successfully"
-                        # Ensure permissions are correct (docker runs as root)
-                        chown -R $SUDO_USER:$SUDO_USER "$ui_dir/package-lock.json" 2>/dev/null || true
-                    else
-                        log_warn "Failed to generate lockfile. Build may be slow."
-                    fi
-                fi
-            fi
+    if [[ "$old" != "$(cat "$FW_UP_SCRIPT")" ]]; then apply_firewall || rc=1; fi
 
-            local compose_cmd
-            local compose_cmd
-            compose_cmd=$(get_compose_cmd) || { log_error "Docker Compose not found."; }
-            
-            # Build image with host networking (bypasses Docker's bridge network issues)
-            local docker_success=false
-            for attempt in 1 2 3; do
-                log_info "Building API image (Attempt $attempt/3)..."
-                if docker build --network=host --label project=samnet-wg -t samnet-wg/api:latest "$DIR/services/api"; then
-                    docker_success=true
-                    break
-                else
-                    log_warn "API build failed, retrying in 10s..."
-                    sleep 10
-                fi
-            done
-
-            # Build UI image with host networking (CRITICAL for npm install speed)
-            if [[ "$(db_get_config web_ui_enabled)" == "true" ]]; then
-                local ui_success=false
-                for attempt in 1 2 3; do
-                    log_info "Building Web UI image (Attempt $attempt/3)..."
-                    if docker build --network=host --label project=samnet-wg -t samnet-wg/ui:latest "$DIR/services/ui"; then
-                        ui_success=true
-                        break
-                    else
-                        log_warn "UI build failed, retrying in 10s..."
-                        sleep 10
-                    fi
-                done
-                if [[ "$ui_success" == false ]]; then
-                    log_warn "Web UI build failed. API will work, but Web UI unavailable."
-                fi
-            fi
-            
-            if [[ "$docker_success" == false ]]; then
-                log_warn "Docker deployment failed after 3 attempts. Continuing with WireGuard-only mode."
-                log_warn "You can manually run 'docker build --network=host -t samnet/api:latest $INSTALL_DIR/services/api' later."
-            else
-                # Start containers using native Docker (more robust than fragile compose versions)
-                log_info "Starting services..."
-
-                # 1. Cleanup old
-                docker rm -f samnet-wg-api samnet-wg-ui samnet-api samnet-ui 2>/dev/null || true
-
-                # 1.5 Create Bridge Network (Windows/Mac compatibility)
-                if ! docker network ls | grep -q "samnet-grid"; then
-                    log_info "Creating Docker network 'samnet-grid'..."
-                    docker network create samnet-grid >/dev/null
-                fi
-
-                # 2. Start API
-                log_info "Launching API..."
-                
-                # Dynamic Port Selection: Check if default port is available
-                local api_port=8766
-                if ! is_port_available "$api_port"; then
-                    log_warn "Port $api_port is already in use. Finding alternative..."
-                    api_port=$(find_available_port 8766)
-                    log_info "Selected alternative API port: $api_port"
-                fi
-                
-                # Save the selected port to database for CLI and other tools to use
-                db_set_config "api_port" "$api_port"
-                log_info "API will run on port $api_port"
-                
-                # Use --network=host so API container can directly access host's wg0 interface
-                # This allows `wg set` to work from within the container
-                # Note: --sysctl not allowed with host network (IP forwarding already enabled on host)
-                if ! docker run -d \
-                    --name samnet-wg-api \
-                    --network=host \
-                    --restart=unless-stopped \
-                    --cap-add=NET_ADMIN \
-                    -v /var/lib/samnet-wg:/var/lib/samnet-wg \
-                    -v /etc/wireguard:/etc/wireguard \
-                    -v "$DIR/clients":/opt/samnet/clients \
-                    -e SAMNET_DB_PATH=/var/lib/samnet-wg/samnet.db \
-                    -e PORT=$api_port \
-                    -e INSECURE_HTTP=true \
-                    -e GIN_MODE=release \
-                    samnet-wg/api:latest >/dev/null; then
-                    log_error "Failed to start API container"
-                    return 1
-                fi
-
-                # 3. Start UI (if enabled)
-                if [[ "$web_ui_enabled" == "true" ]]; then
-                    log_info "Launching Web UI..."
-                    
-                    # Determine UI mode
-                    local ui_mode="lan"
-                    [[ "$(db_get_config web_ui_mode)" == "https" ]] && ui_mode="https"
-                    
-                    # Safety Check: Port 80 conflict
-                    if [[ "$ui_mode" == "lan" ]] && ss -tuln 2>/dev/null | grep -q ":80 "; then
-                        log_error "Port 80 is already in use by another service!"
-                        log_warn "You must stop existing web servers (e.g., Apache, Nginx) before SamNet can use Port 80."
-                        log_warn "Try running: systemctl stop nginx apache2"
-                        return 1
-                    fi
-
-                    # UI also needs host network to connect to API on localhost
-                    if ! docker run -d \
-                        --name samnet-wg-ui \
-                        --network=host \
-                        --restart=unless-stopped \
-                        -v /etc/letsencrypt:/etc/letsencrypt:ro \
-                        -v /var/www/certbot:/var/www/certbot:ro \
-                        -e NGINX_MODE="$ui_mode" \
-                        -e API_PORT="$api_port" \
-                        samnet-wg/ui:latest >/dev/null; then
-                        log_error "Failed to start UI container"
-                        return 1
-                    fi
-
-                    # Verify UI startup
-                    sleep 2
-                    if ! docker ps --format '{{.Names}}' | grep -qE "^samnet(-wg)?-ui$"; then
-                        log_error "Web UI container crashed immediately!"
-                        echo -e "\n${T_YELLOW}--- UI CRASH LOGS ---${T_RESET}"
-                        docker logs samnet-wg-ui 2>&1 | tail -n 20 || docker logs samnet-ui 2>&1 | tail -n 20
-                        echo -e "${T_YELLOW}-----------------------${T_RESET}\n"
-                        return 1
-                    fi
-                fi
-                
-                log_success "Services started successfully"
-            fi
-        fi
-        
-        # Only wait for API if Docker succeeded
-        if [[ "$docker_success" == true ]]; then
-            # Wait for API to be healthy before creating admin (with timeout)
-            log_info "Waiting for API to become ready..."
-            local max_wait=120
-            local waited=0
-            local api_url=$(get_api_url)
-            local curl_err=""
-        while ! curl_err=$(curl -sf --connect-timeout 2 --max-time 5 "${api_url}/health/live" 2>&1); do
-            # Fail fast if container died
-            if ! docker ps --format '{{.Names}}' | grep -qE "^samnet(-wg)?-api$"; then
-                log_error "API container stopped unexpectedly!"
-                echo -e "\n${T_YELLOW}--- API CRASH LOGS ---${T_RESET}"
-                docker logs samnet-wg-api 2>&1 | tail -n 20 || docker logs samnet-api 2>&1 | tail -n 20
-                echo -e "${T_YELLOW}-----------------------${T_RESET}\n"
-                return 1
-            fi
-
-            sleep 2
-            ((waited+=2))
-            
-            # UX: Stream API logs if taking more than 4 seconds
-            if [[ $waited -ge 4 ]] && [[ $((waited % 10)) -eq 0 ]]; then
-                echo -e "  ${T_DIM}Still waiting... (waited ${waited}s)${T_RESET}"
-                echo -e "  ${T_DIM}Latest API Log:${T_RESET} $(docker logs samnet-wg-api 2>&1 | tail -n 1)"
-            fi
-
-            if [[ $waited -ge $max_wait ]]; then
-                log_error "API did not become ready in ${max_wait}s"
-                echo -e "  ${T_DIM}Tried URL: ${api_url}/health/live${T_RESET}"
-                echo -e "  ${T_DIM}Curl Error: ${curl_err}${T_RESET}"
-                echo -e "\n${T_YELLOW}--- API DEBUG LOGS ---${T_RESET}"
-                docker logs samnet-wg-api 2>&1 | tail -n 20 || docker logs samnet-api 2>&1 | tail -n 20
-                echo -e "${T_YELLOW}-----------------------${T_RESET}\n"
-                return 1
-            fi
-        done
-        log_success "API ready after ${waited}s"
-        
-        local temp_pass="changeme"
-        local api_container=$(docker ps --format '{{.Names}}' | grep -E "^samnet(-wg)?-api$" | head -1)
-        if docker exec "$api_container" /home/samnet/api -create-admin "admin" -password "$temp_pass" >/dev/null 2>&1; then
-            # Atomic credential file write - only after admin creation verified
-            local tmp_cred=$(mktemp)
-            cat > "$tmp_cred" <<CREDS
-# SamNet-WG Initial Credentials
-# Created: $(date -Iseconds)
-# DELETE AFTER READING!
-URL: http://$(db_get_config wan_ip):8766
-Username: admin
-Password: $temp_pass
-CREDS
-            chmod 600 "$tmp_cred"
-            mv "$tmp_cred" "$INSTALL_DIR/credentials.txt"
-            log_success "Admin user created"
-        else
-            log_error "Failed to create admin user"
-        fi
-        unset temp_pass
-        fi  # End of docker_success check
-    else
-        log_info "CLI-only mode - skipping Docker/Web UI deployment"
-    fi  # End of services directory check
-    
-    # Start WireGuard last
-    ensure_wg_up
-
-    # Ensure cron is running (for check_expiry fallback)
-    systemctl enable cron 2>/dev/null || true
-    systemctl start cron 2>/dev/null || true
-
-    if [[ "$(db_get_config web_ui_enabled)" == "true" ]]; then
-        log_info "Installing WireGuard sync service..."
-        
-        cat > /etc/systemd/system/samnet-wg-sync.service << 'WGSYNC_SERVICE'
+    # Old versions ran this one as an endless loop.
+    systemctl disable --now samnet-wg-sync.service >/dev/null 2>&1
+    cat > /etc/systemd/system/samnet-wg-sync.service <<UNIT
 [Unit]
-Description=SamNet WireGuard Config Sync (instant reload from API)
-After=wg-quick@wg0.service
-Wants=wg-quick@wg0.service
+Description=SamNet-WG: apply changes that the API could not apply itself
+StartLimitIntervalSec=0
 
 [Service]
-Type=simple
-# Watch the DIRECTORY for trigger file creation (file doesn't exist until API creates it)
-ExecStart=/bin/bash -c 'while true; do inotifywait -qq -e create -e modify --include "\.reload_trigger$" /etc/wireguard/ 2>/dev/null && wg syncconf wg0 <(wg-quick strip wg0) && rm -f /etc/wireguard/.reload_trigger; sleep 0.1; done'
-Restart=always
-RestartSec=5
+Type=oneshot
+ExecStart=/bin/bash $FW_UP_SCRIPT sync
+UNIT
+    cat > /etc/systemd/system/samnet-wg-sync.path <<'UNIT'
+[Unit]
+Description=SamNet-WG: wait for changes made by the API
+
+[Path]
+PathExists=/etc/wireguard/.reload_trigger
+TriggerLimitIntervalSec=0
 
 [Install]
 WantedBy=multi-user.target
-WGSYNC_SERVICE
-        
-        systemctl daemon-reload
-        systemctl enable samnet-wg-sync.service >/dev/null 2>&1
-        systemctl start samnet-wg-sync.service >/dev/null 2>&1
-        log_success "WireGuard sync service installed (instant peer updates)"
+UNIT
+    # Other firewall services delete our rules when they start, so follow them.
+    cat > /etc/systemd/system/samnet-firewall.service <<UNIT
+[Unit]
+Description=SamNet-WG firewall and NAT rules
+After=network-pre.target nftables.service ufw.service firewalld.service docker.service
+PartOf=nftables.service ufw.service firewalld.service docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/bash $FW_UP_SCRIPT up
+
+[Install]
+WantedBy=multi-user.target nftables.service ufw.service firewalld.service docker.service
+UNIT
+    cat > /etc/cron.d/samnet-wg <<CRON
+# SamNet-WG scheduled jobs
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# Expiry dates and data limits, also when the API does not run
+*/5 * * * * root $INSTALL_DIR/samnet.sh --check-expiry >/dev/null 2>&1
+# Daily backup. Does nothing while it is turned off.
+23 2 * * * root $INSTALL_DIR/samnet.sh backup --scheduled >/dev/null 2>&1
+CRON
+    chmod 644 /etc/cron.d/samnet-wg
+    if [[ ! -d /run/systemd/system ]]; then return $rc; fi
+    if ! systemctl daemon-reload || ! systemctl enable samnet-firewall.service >/dev/null 2>&1 ||
+       ! systemctl restart samnet-firewall.service || ! systemctl enable --now samnet-wg-sync.path >/dev/null 2>&1; then
+        log_error "A SamNet service could not be started. See: systemctl status samnet-firewall samnet-wg-sync.path"
+        rc=1
     fi
-    
-    trap - ERR
-    unset INSTALL_STAGE
-    
-    log_success "SamNet-WG Installed!"
-    echo -e "\n  ${C_BOLD}Access:${C_RESET}"
-    local ui_mode=$(db_get_config web_ui_mode)
-    local ui_url=""
-    if [[ "$ui_mode" == "https" ]]; then
-        ui_url="https://$(db_get_config ssl_domain)"
+    systemctl enable --now cron >/dev/null 2>&1 || systemctl enable --now crond >/dev/null 2>&1
+    return $rc
+}
+
+# ─── Containers ───────────────────────────────────────────────────────────────
+
+# build_image api|ui [docker build options]
+build_image() {
+    local name="$1" src="$INSTALL_DIR/services/$1" log try; shift
+    [[ -f "$src/Dockerfile" ]] || { log_error "$src is missing. Run the installer again."; return 1; }
+    log=$(mktemp) || return 1
+    for try in 1 2; do
+        log_info "Building the $name image (a few minutes)..."
+        # Host network: works also where Docker's bridge has no DNS.
+        if docker build --network=host --label project=samnet-wg "$@" -t "samnet-wg/$name:latest" "$src" </dev/null >"$log" 2>&1; then
+            rm -f "${log:?}"
+            return 0
+        fi
+        [[ $try -eq 2 ]] || { log_warn "The build failed, trying once more..."; sleep 5; }
+    done
+    log_error "The $name image could not be built. Last lines:"
+    tail -n 12 "$log" | sed 's/^/      /' >&2
+    rm -f "${log:?}"
+    return 1
+}
+
+# build_images [docker build options]: API, and the Web UI when it is enabled.
+# An image that cannot be built leaves the old one in use.
+build_images() {
+    local rc=0
+    ensure_docker || return 1
+    build_image api "$@" || rc=1
+    if [[ "$(db_get_config web_ui_enabled)" == "true" ]]; then build_image ui "$@" || rc=1; fi
+    docker image prune -f --filter "label=project=samnet-wg" >/dev/null 2>&1
+    return $rc
+}
+
+# run_container NAME URL [docker run options] IMAGE
+# Replaces the container. When the new one does not answer on URL within a
+# minute, the old one comes back.
+run_container() {
+    local name="$1" url="$2" i err; shift 2
+    if docker container inspect "$name" &>/dev/null; then
+        docker rm -f "$name-old" &>/dev/null
+        docker stop "$name" >/dev/null 2>&1
+        docker rename "$name" "$name-old" || { log_error "Docker could not replace the container $name"; return 1; }
+    fi
+    if err=$(docker run -d --name "$name" --network=host --restart=unless-stopped --label project=samnet-wg "$@" 2>&1 >/dev/null); then
+        for ((i = 0; i < 60; i++)); do
+            if curl -skf -o /dev/null --max-time 3 "$url"; then
+                docker rm -f "$name-old" &>/dev/null
+                return 0
+            fi
+            [[ "$(docker inspect -f '{{.State.Restarting}}{{.RestartCount}}' "$name" 2>/dev/null)" =~ ^(true|false)[0-3]$ ]] || break
+            sleep 1
+        done
+        err=$(docker logs --tail 12 "$name" 2>&1)
+    fi
+    log_error "The container $name does not work:"
+    sed 's/^/      /' <<< "${err:-no answer on $url}" >&2
+    docker rm -f "$name" &>/dev/null
+    if docker container inspect "$name-old" &>/dev/null; then
+        docker rename "$name-old" "$name" && docker start "$name" >/dev/null 2>&1 && log_warn "The previous container runs again."
+    fi
+    return 1
+}
+
+# Options that SELinux systems need to read the mounted folders.
+selinux_opt() { if [[ "$(getenforce 2>/dev/null)" == "Enforcing" ]]; then echo "--security-opt=label=disable"; fi; }
+
+# port_holder PORT CONTAINER: name of the program that listens on a TCP port,
+# nothing when it is free or used by our own container.
+port_holder() {
+    local line own published
+    line=$(ss -Hltnp "sport = :$1" 2>/dev/null)
+    own=$(docker inspect -f '{{.State.Pid}}' "$2" 2>/dev/null)
+    if [[ "${own:-0}" != "0" && "$line" == *"pid=$own,"* ]]; then return; fi
+    # Docker can publish a port without any program listening on it.
+    published=$(docker ps --format '{{.Names}} {{.Ports}}' 2>/dev/null | grep -E ":$1->" | awk '{ print $1; exit }')
+    if [[ -n "$published" ]]; then echo "container $published"
+    elif [[ -n "$line" ]]; then sed -n '1s/.*users:(("\([^"]*\)".*/\1/p' <<< "$line" | grep . || echo "another program"; fi
+}
+
+# pick_ui_port PORT: PORT when it is free, or else the first free alternative.
+pick_ui_port() {
+    local port used; used=" $(fw_ssh_ports | tr '\n' ' ')$(get_api_port) "
+    for port in "$1" 8080 8081 8088 8880; do
+        if [[ "$used" != *" $port "* && -z "$(port_holder "$port" samnet-wg-ui)" ]]; then echo "$port"; return 0; fi
+    done
+    return 1
+}
+
+# Choose and save the Web UI port. Other web servers are never touched.
+settle_ui_port() {
+    local want port; want=$(get_ui_port)
+    if ! port=$(pick_ui_port "$want"); then
+        log_error "Port $want is used by $(port_holder "$want" samnet-wg-ui), and 8080, 8081, 8088 and 8880 are not free either. Set web_ui_port to a free port."
+        return 1
+    fi
+    if [[ "$port" != "$want" ]]; then log_warn "Port $want is used by $(port_holder "$want" samnet-wg-ui). The Web UI uses port $port."; fi
+    db_set_config web_ui_port "$port"
+}
+
+# HTTPS needs both ports. Says who holds them.
+https_ports_free() {
+    local port holder rc=0
+    for port in 80 443; do
+        holder=$(port_holder "$port" samnet-wg-ui)
+        [[ -z "$holder" ]] || { log_error "HTTPS needs port $port, but $holder uses it."; rc=1; }
+    done
+    return $rc
+}
+
+get_ui_url() {
+    local port ip
+    if [[ "$(db_get_config web_ui_mode)" == "https" ]]; then echo "https://$(db_get_config ssl_domain)"; return; fi
+    port=$(get_ui_port)
+    ip=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p')
+    [[ -n "$ip" ]] || ip=$(subnet_server_ip "$(get_subnet_cidr)")
+    if [[ "$port" == "80" ]]; then echo "http://$ip"; else echo "http://$ip:$port"; fi
+}
+
+start_api_container() {
+    local port listen host
+    port=$(get_api_port)
+    if [[ -n "$(port_holder "$port" samnet-wg-api)" ]]; then
+        local old="$port"
+        port=$(find_available_port $((old + 1))) || { log_error "No free port for the API near $old"; return 1; }
+        log_warn "Port $old is used by $(port_holder "$old" samnet-wg-api). The API uses port $port."
+    fi
+    db_set_config api_port "$port" || { log_error "Settings could not be saved"; return 1; }
+    listen=$(db_get_config api_listen); listen="${listen:-127.0.0.1}"
+    host="$listen"; [[ "$host" != "0.0.0.0" ]] || host=127.0.0.1
+    mkdir -p /var/lib/samnet-wg "$CLIENT_DIR" && chmod 700 /var/lib/samnet-wg "$CLIENT_DIR"
+    # shellcheck disable=SC2046
+    run_container samnet-wg-api "http://$host:$port/health/live" --cap-add=NET_ADMIN $(selinux_opt) \
+        -v /var/lib/samnet-wg:/var/lib/samnet-wg -v /etc/wireguard:/etc/wireguard -v "$CLIENT_DIR:/opt/samnet/clients" \
+        -e SAMNET_DB_PATH="$DB_PATH" -e LISTEN_ADDR="$listen" -e PORT="$port" -e INSECURE_HTTP=true -e GIN_MODE=release \
+        samnet-wg/api:latest || return 1
+    log_success "API is running"
+}
+
+start_ui_container() {
+    local mode url before; mode=$(db_get_config web_ui_mode)
+    if [[ "$mode" == "https" ]]; then
+        if [[ ! -s /etc/letsencrypt/live/samnet-wg/fullchain.pem ]]; then
+            log_error "There is no certificate yet. Set up HTTPS first (Advanced Tools > Web UI Settings)."
+            return 1
+        fi
+        https_ports_free || return 1
+        url="https://127.0.0.1/"
     else
-        # Show local IP for LAN mode
-        local local_ip=$(hostname -I | awk '{print $1}')
-        ui_url="http://${local_ip:-$(db_get_config wan_ip)}"
+        mode=lan; before=$(get_ui_port)
+        settle_ui_port || return 1
+        url="http://127.0.0.1:$(get_ui_port)/"
     fi
-    [[ "$(db_get_config web_ui_enabled)" == "true" ]] && echo -e "  ├─ Web UI:     ${C_CYAN}${ui_url}${C_RESET}"
-    echo -e "  ├─ CLI:        ${C_WHITE}samnet${C_RESET}"
-    [[ -f "$CRED_FILE" ]] && echo -e "  └─ Credentials: ${C_YELLOW}$CRED_FILE${C_RESET}"
-    
-    echo -e "\n  ${C_RED}${C_BOLD}IMPORTANT:${C_RESET} ${C_WHITE}Forward UDP Port $(db_get_config listen_port) on your router to this device!${C_RESET}"
+    mkdir -p /etc/letsencrypt /var/www/certbot
+    # shellcheck disable=SC2046
+    run_container samnet-wg-ui "$url" $(selinux_opt) \
+        -v /etc/letsencrypt:/etc/letsencrypt:ro -v /var/www/certbot:/var/www/certbot:ro \
+        -e NGINX_MODE="$mode" -e API_PORT="$(get_api_port)" -e UI_PORT="$(get_ui_port)" \
+        samnet-wg/ui:latest || return 1
+    if [[ "$mode" == "lan" && "$before" != "$(get_ui_port)" ]]; then apply_firewall >/dev/null; fi
+    log_success "Web UI is running: $(get_ui_url)"
+}
+
+# ─── Install settings ─────────────────────────────────────────────────────────
+# The W_* variables hold the choices. Nothing is saved before "Apply".
+
+# Fill them: saved settings win, then an existing wg0.conf, then defaults.
+load_install_settings() {
+    local preset cidr port
+    W_FRESH=no; [[ -f "$WG_CONF" ]] || W_FRESH=yes
+    W_WAN=$(db_get_config wan_ip 2>/dev/null); W_GUESS="$W_WAN"
+    # Without internet this finds only the LAN address. That is a guess for the user to check.
+    if [[ -z "$W_WAN" ]] && W_GUESS=$(detect_public_ip); then W_WAN="$W_GUESS"; fi
+    W_HOST=$(db_get_config endpoint_hostname 2>/dev/null)
+    W_PORT=$(db_get_config listen_port 2>/dev/null)
+    W_SUBNET=$(db_get_config subnet_cidr 2>/dev/null)
+    W_MTU=$(db_get_config mtu 2>/dev/null)
+    if [[ -f "$WG_CONF" ]] && ! wg_conf_is_ours; then
+        W_PORT=$(conf_get "$WG_CONF" ListenPort); [[ -n "$W_PORT" ]] || W_PORT=$(wg show wg0 listen-port 2>/dev/null)
+        W_SUBNET=$(subnet_network "$(conf_get "$WG_CONF" Address)")
+        W_MTU=$(conf_get "$WG_CONF" MTU)
+    fi
+    valid_port "$W_PORT" || W_PORT=$(conf_get "$WG_CONF" ListenPort)
+    valid_port "$W_PORT" || W_PORT=51820
+    valid_cidr "$W_SUBNET" || W_SUBNET=$(subnet_network "$(conf_get "$WG_CONF" Address)")
+    if [[ "$W_FRESH" == "yes" ]]; then
+        if vpn_port_busy "$W_PORT"; then
+            for ((port = 51821; port < 51900; port++)); do vpn_port_busy "$port" || break; done
+            log_warn "UDP port $W_PORT is used by $(udp_port_holder "$W_PORT"). The VPN uses port $port."
+            W_PORT=$port
+        fi
+        if [[ -z "$W_SUBNET" || -n "$(subnet_conflict "$W_SUBNET")" ]]; then
+            W_SUBNET=""
+            for preset in "${IP_POOL_PRESETS[@]}"; do
+                IFS='|' read -r _ cidr _ <<< "$preset"
+                [[ -z "$(subnet_conflict "$cidr")" ]] && { W_SUBNET="$cidr"; break; }
+            done
+        fi
+    fi
+    W_UI=$(db_get_config web_ui_enabled 2>/dev/null); W_UI="${W_UI:-false}"
+    W_UI_PORT=$(get_ui_port)
+    W_FW=$(get_firewall_mode)
+    W_KEEP=yes
+}
+
+save_install_settings() {
+    local pair rc=0
+    for pair in "wan_ip=$W_WAN" "endpoint_hostname=$W_HOST" "listen_port=$W_PORT" "subnet_cidr=$W_SUBNET" "mtu=$W_MTU" \
+                "firewall_mode=$W_FW" "web_ui_enabled=$W_UI" "web_ui_port=$W_UI_PORT"; do
+        [[ -z "${pair#*=}" && "${pair%%=*}" != "endpoint_hostname" ]] || db_set_config "${pair%%=*}" "${pair#*=}" || rc=1
+    done
+    [[ -n "$(db_get_config web_ui_mode)" ]] || db_set_config web_ui_mode lan || rc=1
+    [[ $rc -eq 0 ]] || log_error "The settings could not be saved in $DB_PATH"
+    return $rc
+}
+
+# Put the API and Web UI sources in place. Old files must not stay in the build folder.
+copy_services() {
+    [[ "$(realpath "$DIR")" != "$(realpath "$INSTALL_DIR")" ]] || return 0
+    if [[ ! -d "$DIR/services" ]]; then
+        [[ -d "$INSTALL_DIR/services" ]] && return 0
+        log_warn "The folder 'services' is not next to this script, so there is no API and Web UI. Use the install command from the README to get them."
+        return 1
+    fi
+    rm -rf "${INSTALL_DIR:?}/services.new" "${INSTALL_DIR:?}/services.old"
+    cp -r "$DIR/services" "$INSTALL_DIR/services.new" || { log_warn "Could not copy the API and Web UI files to $INSTALL_DIR"; return 1; }
+    if [[ -d "$INSTALL_DIR/services" ]]; then mv "$INSTALL_DIR/services" "$INSTALL_DIR/services.old"; fi
+    mv "$INSTALL_DIR/services.new" "$INSTALL_DIR/services"
+    rm -rf "${INSTALL_DIR:?}/services.old"
+}
+
+# API, Web UI and login. A failure here leaves the VPN running.
+deploy_containers() {
+    local rc=0 ui; ui=$(db_get_config web_ui_enabled)
+    copy_services && ensure_docker || return 1
+    build_images || rc=1
+    # Docker changes the FORWARD chain when it starts.
+    "$FW_UP_SCRIPT" up || rc=1
+    docker image inspect samnet-wg/api:latest &>/dev/null || return 1
+    if start_api_container; then
+        if [[ "$(db_query "SELECT COUNT(*) FROM users;")" == "0" ]]; then reset_admin_password save || rc=1; fi
+    else rc=1; fi
+    if [[ "$ui" == "true" ]]; then
+        docker image inspect samnet-wg/ui:latest &>/dev/null && start_ui_container || rc=1
+    fi
+    return $rc
+}
+
+# Installs, or repairs what is there. Fails only when the VPN does not work.
+do_install() {
+    check_root
+    local rc
+    exec 8>/run/samnet-install.lock || { log_error "Cannot write to /run"; return 1; }
+    if ! flock -n 8; then
+        exec 8>&-
+        log_error "Another SamNet-WG installation is running."
+        return 1
+    fi
+    _do_install 8>&-; rc=$?   # programs started from here must not keep the lock
+    exec 8>&-
+    return $rc
+}
+
+_do_install() {
+    local warn=() INSTALL_SNAP=""
+    run_preflight_checks || return 1
+    load_install_settings
+    if [[ "$INTERACTIVE" == "true" ]]; then
+        if ! run_install_wizard; then
+            log_info "Installation cancelled. Nothing was changed."
+            return 0
+        fi
+    elif [[ "$W_FRESH" == "no" ]]; then
+        log_info "WireGuard is already set up here. Peers and settings stay as they are."
+    fi
+    if [[ -z "$W_SUBNET" ]]; then
+        log_error "All suggested VPN subnets overlap with networks of this server. Use the step-by-step wizard (samnet --interactive)."
+        return 1
+    fi
+
+    # From here on the VPN. Any failure puts the old state back.
+    ensure_dependencies || return 1
+    ensure_db_init
+    if ! snapshot_install; then log_error "Cannot save the current state in /root"; return 1; fi
+    save_install_settings || { rollback_install "settings not saved"; return 1; }
+    if [[ "$W_UI" == "true" && "$(db_get_config web_ui_mode)" != "https" ]]; then settle_ui_port || warn+=("The Web UI has no free port."); fi
+    adopt_handmade_conf || { rollback_install "the existing wg0.conf could not be taken over"; return 1; }
+    gen_server_keys || { rollback_install "no server keys"; return 1; }
+    write_wg_conf || { rollback_install "wg0.conf could not be written: $PEER_ERR"; return 1; }
+    FW_KEEP_PORTS="$W_KEEP"
+    if ! apply_firewall; then FW_KEEP_PORTS=yes; rollback_install "the firewall rules could not be loaded"; return 1; fi
+    FW_KEEP_PORTS=yes
+    ensure_wg_up || { rollback_install "WireGuard did not start"; return 1; }
+    rm -rf "${INSTALL_SNAP:?}"; INSTALL_SNAP=""
+
+    install_self || warn+=("The command 'samnet' could not be installed in /usr/local/bin.")
+    rescue_client_files
+    ensure_system_integration || warn+=("A system service could not be set up.")
+    reconcile_db_with_files || warn+=("The database and the client files could not be compared.")
+    deploy_containers || warn+=("The API or Web UI does not run. The VPN works without it; managing peers works with the command 'samnet'. Try again with: samnet --install")
+
+    [[ -n "$W_HOST$W_WAN" ]] || warn+=("The public address of this server could not be found. You are asked for it when you add a peer in the menu.")
+
+    echo
+    if [[ ${#warn[@]} -eq 0 ]]; then log_success "SamNet-WG is ready."
+    else
+        log_success "The VPN is ready, but not everything is:"
+        printf '      - %s\n' "${warn[@]}"
+    fi
+    ui_kv "VPN" "$(get_endpoint_host || echo "public address unknown"):$W_PORT/udp, subnet $W_SUBNET"
+    ui_kv "Firewall" "$W_FW mode"
+    if [[ "$W_UI" == "true" ]] && docker container inspect samnet-wg-ui &>/dev/null; then ui_kv "Web UI" "$(get_ui_url)"; fi
+    ui_kv "Terminal" "sudo samnet"
+    if [[ -f "$CRED_FILE" ]]; then ui_kv "Login" "saved in $CRED_FILE"; fi
+    if ip -4 route get 1.1.1.1 2>/dev/null | grep -qE ' src (10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.)'; then
+        log_warn "This server is behind a router or cloud firewall. Forward UDP port $W_PORT to it there."
+    fi
+    return 0
+}
+
+# Fills the W_* variables. Returns 1 when the user goes back or stops.
+# Last step of the install wizard; uses its W_ variables.
+draw_install_review() {
+    ui_draw_header_mini "Review"
+    local ui="no" closed=""
+    [[ "$W_UI" != "true" ]] || ui="yes, port $W_UI_PORT"
+    ui_box "Nothing was changed so far" \
+        "Address:   ${W_HOST:-$W_WAN}" "VPN port:  $W_PORT/udp" "Subnet:    $W_SUBNET" \
+        "Web UI:    $ui" "Firewall:  $W_FW mode"
+    if [[ "$W_FW" == "samnet" ]]; then
+        printf "    SSH stays open: port %s\n" "$(fw_ssh_ports | tr '\n' ' ')"
+        if [[ "$W_KEEP" == "no" ]]; then
+            closed=$(fw_listeners | awk '{ printf "%s/%s (%s)  ", $1, $2, $3 }')
+            [[ -z "$closed" ]] || log_warn "These ports will be closed: $closed"
+        fi
+    fi
+    printf "\n"
+    menu_option "A" "Apply" "Install with these settings"
+    menu_option "B" "Back" ""
+    menu_option "X" "Stop" "Change nothing"
+    ui_menu_footer
 }
 
 run_install_wizard() {
-    local step=1 wan_ip="" port="51820" subnet="10.100.0.0/24"
-    
-    # FAILSAFE: Block installation on active system
-    if systemctl is-active --quiet wg-quick@wg0 || docker ps --format '{{.Names}}' | grep -qE "^samnet(-wg)?-api$"; then
-        echo
-        ui_box_danger "SYSTEM ACTIVE" \
-            "SamNet is already running!" \
-            "" \
-            "You cannot run the install wizard on top of a live system." \
-            "Please uninstall first or run the 'Repair' wizard."
-        echo
-        wait_key
-        return
+    local step=1 c last=6 handmade=no
+    if [[ "$W_FRESH" == "no" ]]; then
+        if wg_conf_is_ours; then
+            log_info "SamNet-WG is already installed. A repair keeps all peers, keys and settings."
+            ui_confirm "Repair it now?"
+            return
+        fi
+        handmade=yes
+        ui_box_info "Existing WireGuard server found" \
+            "SamNet-WG can take over $WG_CONF." \
+            "Key, port $W_PORT, subnet $W_SUBNET and all peers stay the same." \
+            "Its own PostUp/PostDown commands are replaced by ours."
+        ui_confirm "Take it over?" || return 1
     fi
-    
+
     while true; do
-        show_banner
-        printf "  ${C_DIM}Step %d of 6${C_RESET}\n" "$step"
-        
+        ui_draw_header_mini "Install, step $step of $last"
         case $step in
             1)
-                section "WAN IP Address"
-                local detected=$(detect_public_ip)
-                if [[ -n "$detected" ]]; then
-                    printf "  Detected: ${C_WHITE}%s${C_RESET}\n\n" "$detected"
-                    menu_option "Y" "Use detected" ""
-                    menu_option "M" "Enter manually" ""
-                    menu_option "B" "Back" ""
-                    menu_option "Q" "Quit" ""
-                    
-                    printf "\n${C_CYAN}❯${C_RESET} "
-                    local c=$(read_key)
-                    case "${c^^}" in
-                        B) return 1 ;;
-                        Y) wan_ip="$detected"; ((step++)) ;;
-                        M) wan_ip=$(prompt "Enter IP"); [[ -n "$wan_ip" ]] && ((step++)) ;;
-                        Q) exit 0 ;;
-                    esac
-                else
-                    wan_ip=$(prompt "Enter public IP")
-                    [[ -n "$wan_ip" ]] && ((step++))
-                fi
-                [[ -n "$wan_ip" ]] && db_set_config "wan_ip" "$wan_ip"
-                
-                # Custom Endpoint Hostname
-                echo ""
-                if ui_confirm "Do you have a custom domain/hostname (e.g. vpn.example.com)?"; then
-                    local cust_host=$(prompt "Enter hostname")
-                    [[ -n "$cust_host" ]] && db_set_config "endpoint_hostname" "$cust_host"
-                else
-                    db_set_config "endpoint_hostname" "" # Clear if not used
-                fi
+                section "Public address"
+                printf "  Clients connect to this address. A domain name works too.\n\n"
+                c=$(ui_prompt "Address or domain (Q = quit)" "${W_HOST:-$W_GUESS}")
+                if [[ "${c^^}" == "Q" ]]; then return 1; fi
+                if valid_ipv4 "$c"; then W_WAN="$c"; W_HOST=""; step=2
+                elif valid_endpoint_host "$c"; then W_HOST="$c"; step=2
+                else log_error "That is not an IPv4 address or domain name."; wait_key; fi
+                # The next two steps come from the existing wg0.conf.
+                if [[ $step -eq 2 && "$handmade" == "yes" ]]; then step=4; fi
                 ;;
             2)
-                section "WireGuard Port"
-                echo "  Enter the UDP port for WireGuard traffic (Default: 51820)"
-                echo "  Type 'B' to go back to previous step."
-                echo
-                
-                while true; do
-                    port=$(prompt "Port [B=Back]" "51820")
-                    
-                    # Check for back command first
-                    if [[ "${port^^}" == "B" ]]; then
-                        ((step--))
-                        break
-                    fi
-                    
-                    # Validate port number
-                    if [[ "$port" =~ ^[0-9]+$ ]] && ((port >= 1 && port <= 65535)); then
-                        db_set_config "listen_port" "$port"
-                        ((step++))
-                        break
-                    else
-                        log_error "Invalid port. Must be a number 1-65535."
-                    fi
-                done
+                section "VPN port"
+                c=$(ui_prompt "UDP port (B = back)" "$W_PORT")
+                if [[ "${c^^}" == "B" ]]; then step=1
+                elif ! valid_port "$c"; then log_error "Enter a number from 1 to 65535."; wait_key
+                elif vpn_port_busy "$c"; then log_error "UDP port $c is used by $(udp_port_holder "$c")."; wait_key
+                else W_PORT="$c"; step=3; fi
                 ;;
             3)
-                section "Web UI Dashboard"
-                printf "\n  ${C_BOLD}Access your VPN from a web browser.${C_RESET}\n\n"
-                
-                menu_option "1" "Skip for now" "CLI only mode [DEFAULT]"
-                menu_option "2" "LAN Only (HTTP)" "Local network access"
-                menu_option "B" "Back" ""
-                
-                printf "\n"
-                local c=$(prompt "Select [1-2, B]" "1")
-                case "${c^^}" in
-                    1)
-                        db_set_config "web_ui_enabled" "false"
-                        ((step++))
-                        ;;
-                    2)
-                        db_set_config "web_ui_enabled" "true"
-                        db_set_config "web_ui_mode" "lan"
-                        ((step++))
-                        ;;
-                    B) ((step--)) ;;
-                esac
+                section "VPN subnet"
+                run_subnet_wizard
+                if [[ -n "$WIZARD_SUBNET" ]]; then W_SUBNET="$WIZARD_SUBNET"; step=4; else step=2; fi
                 ;;
             4)
-                if ! run_firewall_mode_wizard "install"; then
-                    ((step--))
-                else
-                    ((step++))
-                fi
-                ;;
-
-            5)
-                section "Subnet Selection"
-                run_subnet_wizard
-                [[ -n "$WIZARD_SUBNET" ]] && { db_set_config "subnet_cidr" "$WIZARD_SUBNET"; ((step++)); } || ((step--))
-                ;;
-            6)
-                section "Review & Apply"
-                draw_box "Configuration" \
-                    "WAN IP:    $(db_get_config wan_ip)" \
-                    "Port:      $(db_get_config listen_port)" \
-                    "Web UI:    $(db_get_config web_ui_enabled)" \
-                    "Firewall:  $(db_get_config firewall_mode)" \
-                    "Subnet:    $(db_get_config subnet_cidr)"
-                
-                menu_option "A" "Apply" ""
+                section "Web UI"
+                printf "  Manage the VPN in a web browser. It needs Docker.\n\n"
+                menu_option "1" "No Web UI" "Only the terminal"
+                menu_option "2" "Web UI" "HTTP, for your local network and the VPN"
                 menu_option "B" "Back" ""
-                menu_option "X" "Abort" ""
-                printf "\n${C_CYAN}❯${C_RESET} "
-                local c=$(read_key)
+                printf "\n"
+                c=$(ui_prompt "Select" "$([[ "$W_UI" == "true" ]] && echo 2 || echo 1)")
                 case "${c^^}" in
+                    1) W_UI=false; step=5 ;;
+                    2) wizard_ui_port && { W_UI=true; step=5; } ;;
+                    B) if [[ "$handmade" == "yes" ]]; then step=1; else step=3; fi ;;
+                esac
+                ;;
+            5) if run_firewall_mode_wizard install; then step=6; else step=4; fi ;;
+            6)
+                ui_menu draw_install_review -
+                case "${KEY^^}" in
                     A) return 0 ;;
-                    B) ((step--)) ;;
-                    X) exit 0 ;;
+                    B) step=5 ;;
+                    X|Q) return 1 ;;
                 esac
                 ;;
         esac
     done
 }
 
+# Ask for the Web UI port. Offers one that no other program uses.
+wizard_ui_port() {
+    local port holder; port=$(pick_ui_port "$W_UI_PORT") || port=""
+    if [[ "$port" != "$W_UI_PORT" ]]; then log_info "Port $W_UI_PORT is used by $(port_holder "$W_UI_PORT" samnet-wg-ui). It keeps running."; fi
+    port=$(ui_prompt "Web UI port (B = back)" "$port")
+    if [[ "${port^^}" == "B" ]]; then return 1; fi
+    if ! valid_port "$port"; then log_error "Enter a number from 1 to 65535."; wait_key; return 1; fi
+    holder=$(port_holder "$port" samnet-wg-ui)
+    if [[ -z "$holder" && ( "$port" == "$(get_api_port)" || " $(fw_ssh_ports | tr '\n' ' ')" == *" $port "* ) ]]; then holder="SSH or the SamNet API"; fi
+    if [[ -n "$holder" ]]; then log_error "Port $port is used by $holder."; wait_key; return 1; fi
+    W_UI_PORT="$port"
+}
 
+# Sets WIZARD_SUBNET, empty for "back".
 run_subnet_wizard() {
+    local i=1 cidrs=() cidr desc preset c other
     WIZARD_SUBNET=""
-    printf "\n  ${T_BOLD}Recommended /24 Pools:${T_RESET}\n\n"
-    
-    local i=1
-    local options=()
-    local cidrs=()
-    
-    # Show Pool Presets FIRST (user requested /24 pools at top)
-    for preset in "${IP_POOL_PRESETS[@]}"; do
-        IFS='|' read -r id cidr max desc <<< "$preset"
-        printf "  ${C_CYAN}[%d]${C_RESET} %-15s ${C_DIM}%s${C_RESET}\n" "$i" "$cidr" "$desc"
-        cidrs[$i]="$cidr"
-        ((i++))
+    printf "\n  ${T_BOLD}Recommended:${T_RESET}\n\n"
+    for preset in "${IP_POOL_PRESETS[@]}" "" "${SIZE_PRESETS[@]}"; do
+        if [[ -z "$preset" ]]; then printf "\n  ${T_BOLD}Other sizes:${T_RESET}\n\n"; continue; fi
+        IFS='|' read -r _ cidr _ desc <<< "$preset"
+        other=$(subnet_conflict "$cidr")
+        [[ -z "$other" ]] || desc="Not possible, overlaps with $other"
+        printf "  ${C_CYAN}[%2d]${C_RESET} %-17s ${C_DIM}%s${C_RESET}\n" "$i" "$cidr" "$desc"
+        cidrs[i]="$cidr"; i=$((i + 1))
     done
-    
-    printf "\n  ${T_BOLD}Or Select Custom Size:${T_RESET}\n\n"
-    
-    # Show Size Presets SECOND
-    for preset in "${SIZE_PRESETS[@]}"; do
-        IFS='|' read -r id cidr max desc <<< "$preset"
-        printf "  ${C_CYAN}[%d]${T_RESET} %-15s ${C_DIM}%s${C_RESET}\n" "$i" "$cidr" "$desc"
-        cidrs[$i]="$cidr"
-        ((i++))
+    printf "\n  You can also type your own, like 10.20.30.0/24\n\n"
+    while true; do
+        c=$(ui_prompt "Number or subnet (B = back)" "$W_SUBNET")
+        [[ "${c^^}" == "B" ]] && return 0
+        if [[ "$c" =~ ^[0-9]{1,2}$ ]]; then c="${cidrs[$((10#$c))]:-}"; fi
+        if ! c=$(subnet_network "$c"); then log_error "Enter a number from the list or a subnet from /16 to /30."; continue; fi
+        case "$c" in 10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*) ;; *) log_error "Use a private subnet (10.x, 172.16-31.x or 192.168.x)."; continue ;; esac
+        other=$(subnet_conflict "$c")
+        if [[ -n "$other" ]]; then log_error "$c overlaps with $other on this server."; continue; fi
+        WIZARD_SUBNET="$c"
+        return 0
     done
-    
-    echo
-    menu_option "B" "Back" ""
-    printf "\n${C_CYAN}❯${C_RESET} "
-    
-    local c=$(prompt "Select [1-$((i-1))]" "3")
-    
-    if [[ "$c" =~ ^[0-9]+$ ]] && [[ "$c" -ge 1 && "$c" -lt "$i" ]]; then
-        WIZARD_SUBNET="${cidrs[$c]}"
-    elif [[ "${c^^}" == "B" ]]; then
-        WIZARD_SUBNET=""
-    else
-        # Default to Large (/24) if invalid or empty
-        WIZARD_SUBNET="10.100.0.0/24"
-    fi
 }
 
 # ══════════════════════════════════════════════════════════════════════════════
 # 8. TUI SCREENS
 # ══════════════════════════════════════════════════════════════════════════════
 
+draw_install() {
+    ui_draw_header_mini "Install & Repair"
+    menu_option "1" "Quick Install" "Uses sensible defaults, keeps existing settings"
+    menu_option "2" "Step-by-Step Wizard" "You choose address, port, subnet and firewall"
+    menu_option "3" "Repair" "Reload config, firewall and services"
+    menu_option "4" "Check Only" "Changes nothing"
+    printf "\n"
+    menu_option "B" "Back" ""
+    ui_menu_footer
+}
+
 screen_install() {
     while true; do
-        ui_draw_header_mini "Install & Repair"
-        menu_option "1" "Zero-Touch Install" "Auto-setup"
-        menu_option "2" "Step-by-Step Wizard" "Guided"
-        menu_option "3" "Repair / Self-Heal" ""
-        menu_option "4" "Validate Only" "Dry-run"
-        printf "\n"
-        menu_option "B" "Back" ""
-        
-        ui_draw_footer "[1-4] Select  [B] Back"
-        printf "\n${T_CYAN}❯${T_RESET} "
-        
-        local key=$(read_key)
-        case "$key" in
-            1) INTERACTIVE=false; do_install; wait_key ;;
-            2) INTERACTIVE=true; do_install; wait_key ;;
+        ui_menu draw_install
+        case "$KEY" in
+            1)
+                printf "\n"
+                if ui_confirm "Install or repair SamNet-WG on this server now?"; then INTERACTIVE=false; do_install; wait_key; fi
+                ;;
+            2) INTERACTIVE=true; do_install; INTERACTIVE=false; wait_key ;;
             3) run_repair; wait_key ;;
             4) run_dry_validator; wait_key ;;
             b|B|$'\x1b') return ;;
@@ -3539,225 +3011,26 @@ screen_install() {
     done
 }
 
-# Interactive QR Code Selector
-list_peers_qr() {
-    ui_draw_header_mini "Peer QR Codes"
-    
-    local client_dir="$INSTALL_DIR/clients"
-    
-    if [[ ! -d "$client_dir" ]]; then
-        log_error "No persistent client configs found."
-        log_info "Only peers created after this update have saved configs."
-        wait_key
-        return
-    fi
-    
-    local configs=("$client_dir"/*.conf)
-    if [[ ! -e "${configs[0]}" ]]; then
-        log_error "No client configurations found."
-        wait_key
-        return
-    fi
-    
-    echo "  Select a peer to view QR code:"
-    echo ""
-    
-    local i=1
-    local valid_indices=()
-    local files=()
-    
-    for conf in "${configs[@]}"; do
-        local name=$(basename "$conf" .conf)
-        printf "    ${T_CYAN}[%d]${T_RESET} %-15s ${C_DIM}%s${C_RESET}\n" "$i" "$name"
-        files[$i]="$conf"
-        valid_indices+=("$i")
-        ((i++))
-    done
-    
-    local selection=$(prompt "Select peer #")
-    
-    if [[ -z "$selection" ]]; then return; fi
-    
-    if [[ " ${valid_indices[*]} " =~ " ${selection} " ]]; then
-        local target="${files[$selection]}"
-        if [[ -f "$target" ]]; then
-             ui_clear
-             ui_draw_header_mini "QR Code: $(basename "$target" .conf)"
-             qrencode -t UTF8 -r "$target"
-             echo ""
-             wait_key
-        fi
-    else
-        log_error "Invalid selection."
-        sleep 1
-    fi
-}
+draw_advanced() {
+    ui_draw_header_mini "Advanced Tools"
 
-screen_security() {
-    while true; do
-        show_banner
-        section "Security & Access"
-        
-        menu_option "1" "Secrets Health" ""
-        menu_option "2" "Audit Log" ""
-        menu_option "3" "Rotate Token" ""
-        menu_option "4" "Firewall Ports" "Add/remove open ports"
-        menu_option "B" "Back" ""
-        
-        printf "\n${C_CYAN}❯${C_RESET} "
-        local c=$(read_key)
-        case "${c^^}" in
-            1) secrets_health ;;
-            2) view_audit ;;
-            3) rotate_token ;;
-            4) screen_firewall_ports ;;
-            B|G) return ;;
-            Q) cleanup_exit 0 ;;
-        esac
-    done
-}
-
-screen_firewall_ports() {
-    while true; do
-        show_banner
-        section "Firewall Ports"
-        
-        local mode=$(db_get_config "firewall_mode")
-        printf "  ${T_DIM}Current mode: ${T_RESET}${C_CYAN}%s${C_RESET}\n\n" "${mode:-not set}"
-        
-        if [[ "$mode" != "samnet" ]]; then
-            log_warn "Firewall is in '$mode' mode - use your external firewall tool"
-            log_info "Change to 'samnet' mode to manage ports here"
-            echo ""
-            menu_option "M" "Change Mode" ""
-            menu_option "B" "Back" ""
-            printf "\n${C_CYAN}❯${C_RESET} "
-            local c=$(read_key)
-            case "${c^^}" in
-                M) run_firewall_mode_wizard && apply_firewall ;;
-                B|Q) return ;;
-            esac
-            continue
-        fi
-        
-        menu_option "1" "List Open Ports" ""
-        menu_option "2" "Add Port" ""
-        menu_option "3" "Remove Port" ""
-        menu_option "M" "Change Mode" ""
-        menu_option "B" "Back" ""
-        
-        printf "\n${C_CYAN}❯${C_RESET} "
-        local c=$(read_key)
-        case "${c^^}" in
-            1)
-                echo ""
-                list_firewall_ports
-                wait_key
-                ;;
-            2)
-                echo ""
-                read -r -p "  Port number: " port
-                [[ -z "$port" ]] && continue
-                
-                echo ""
-                echo "  ${C_BOLD}Protocol:${C_RESET}"
-                menu_option "1" "TCP" "(default)"
-                menu_option "2" "UDP" ""
-                menu_option "3" "Both" ""
-                printf "\n  ${C_CYAN}❯${C_RESET} "
-                local proto_choice=$(read_key)
-                
-                case "$proto_choice" in
-                    1|"") 
-                        add_firewall_port "$port" "tcp"
-                        ;;
-                    2)
-                        add_firewall_port "$port" "udp"
-                        ;;
-                    3)
-                        add_firewall_port "$port" "tcp"
-                        add_firewall_port "$port" "udp"
-                        ;;
-                esac
-                wait_key
-                ;;
-            3)
-                echo ""
-                read -r -p "  Port to remove: " port
-                [[ -z "$port" ]] && continue
-                
-                echo ""
-                echo "  ${C_BOLD}Protocol:${C_RESET}"
-                menu_option "1" "TCP" "(default)"
-                menu_option "2" "UDP" ""
-                menu_option "3" "Both" ""
-                printf "\n  ${C_CYAN}❯${C_RESET} "
-                local proto_choice=$(read_key)
-                
-                case "$proto_choice" in
-                    1|"") 
-                        remove_firewall_port "$port" "tcp"
-                        ;;
-                    2)
-                        remove_firewall_port "$port" "udp"
-                        ;;
-                    3)
-                        remove_firewall_port "$port" "tcp"
-                        remove_firewall_port "$port" "udp"
-                        ;;
-                esac
-                wait_key
-                ;;
-            M)
-                run_firewall_mode_wizard && apply_firewall
-                ;;
-            B|Q) return ;;
-        esac
-    done
-}
-
-screen_observability() {
-    while true; do
-        show_banner
-        section "Observability"
-        
-        menu_option "1" "Health Check" ""
-        menu_option "2" "Recent Logs" ""
-        menu_option "3" "Audit Log" ""
-        menu_option "B" "Back" ""
-        
-        printf "\n${C_CYAN}❯${C_RESET} "
-        local c=$(read_key)
-        case "${c^^}" in
-            1) check_health ;;
-            2) tail_logs ;;
-            3) view_audit ;;
-            B|G) return ;;
-            Q) cleanup_exit 0 ;;
-        esac
-    done
+    menu_option "1" "Validate" "Check everything, change nothing"
+    menu_option "2" "Firewall Diff" "Planned vs applied"
+    menu_option "3" "Troubleshooter" "Find problems and fix them"
+    menu_option "4" "Repair Wizard" "Rebuild config, firewall and services"
+    menu_option "5" "Export Diagnostics" "File for a bug report, without secrets"
+    menu_option "6" "Watch Mode" "Live dashboard"
+    menu_option "7" "Quick Bench" "Database and API response time"
+    menu_option "D" "DDNS Setup" "Configure Dynamic DNS"
+    menu_option "W" "Web UI Settings" "Start, stop, HTTPS"
+    menu_option "B" "Back" ""
+    ui_menu_footer
 }
 
 screen_advanced_v2() {
     while true; do
-        show_banner
-        section "Advanced Tools"
-        log_warn "For advanced operators only."
-        
-        menu_option "1" "Dry-Run Validator" "Zero side-effect check"
-        menu_option "2" "Firewall Diff" "Planned vs applied"
-        menu_option "3" "Troubleshooter" "Guided diagnostics"
-        menu_option "4" "Repair Wizard" "Step-by-step fix"
-        menu_option "5" "Export Diagnostics" "Sanitized bundle"
-        menu_option "6" "Watch Mode" "Live dashboard"
-        menu_option "7" "Quick Bench" "Performance test"
-        menu_option "D" "DDNS Setup" "Configure Dynamic DNS"
-        menu_option "W" "Web UI Settings" "Enable/HTTPS/LAN mode"
-        menu_option "B" "Back" ""
-        
-        printf "\n${C_CYAN}❯${C_RESET} "
-        local c=$(read_key)
-        case "${c^^}" in
+        ui_menu draw_advanced
+        case "${KEY^^}" in
             1) run_dry_validator ;;
             2) firewall_diff_viewer ;;
             3) run_troubleshooter ;;
@@ -3767,122 +3040,240 @@ screen_advanced_v2() {
             7) quick_bench ;;
             D) configure_ddns ;;
             W) screen_webui_settings ;;
-            B|G) return ;;
+            B|$'\x1b') return ;;
             Q) cleanup_exit 0 ;;
         esac
     done
+}
+
+ui_container_running() { docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "samnet-wg-ui"; }
+
+# Start the Web UI, and first whatever it needs. Settings change only on success.
+web_ui_enable() {
+    local before; before=$(db_get_config web_ui_enabled)
+    if ! command -v docker &>/dev/null; then
+        log_info "The Web UI needs Docker. Installing it..."
+        ( ensure_dependencies true ) || { log_error "Docker could not be installed."; return 1; }
+    fi
+    # The build, container and firewall functions read these settings.
+    [[ -n "$(db_get_config web_ui_mode)" ]] || db_set_config "web_ui_mode" "lan"
+    db_set_config "web_ui_enabled" "true" || { log_error "Settings could not be saved."; return 1; }
+    # Only what is missing: a full build takes minutes on a small server.
+    if ensure_docker &&
+       { docker image inspect samnet-wg/api:latest &>/dev/null || build_image api; } &&
+       { docker image inspect samnet-wg/ui:latest &>/dev/null || build_image ui; } &&
+       start_api_container && start_ui_container && ui_container_running; then
+        apply_firewall || log_warn "The firewall could not be updated. The Web UI may be reachable only from this server."
+        return 0
+    fi
+    db_set_config "web_ui_enabled" "${before:-false}"
+    return 1
+}
+
+web_ui_disable() {
+    if ui_container_running && ! docker stop samnet-wg-ui >/dev/null; then return 1; fi
+    db_set_config "web_ui_enabled" "false" || return 1
+    apply_firewall || log_warn "The firewall could not be updated."
+}
+
+# Get a certificate and switch the Web UI to HTTPS.
+web_ui_https() {
+    local domain email
+    domain=$(prompt "Domain that points to this server (e.g. vpn.example.com)")
+    [[ -n "$domain" ]] || return 1
+    if valid_ipv4 "$domain" || ! valid_endpoint_host "$domain"; then log_error "That is not a valid domain name."; return 1; fi
+    email=$(prompt "E-mail for expiry notices" "admin@$domain")
+    setup_https "$domain" "$email"
+    if [[ "$(db_get_config ssl_domain)" != "$domain" || ! -s /etc/letsencrypt/live/samnet-wg/fullchain.pem ]]; then
+        log_error "No certificate was issued. The Web UI stays as it was."
+        return 1
+    fi
+    db_set_config "web_ui_mode" "https"
+    web_ui_enable
+}
+
+# Uses the variables of screen_webui_settings.
+draw_webui_settings() {
+    ui_draw_header_mini "Web UI Settings"
+    printf "\n    ${C_BOLD}Current Status:${C_RESET}\n"
+    if [[ "$running" == "true" ]]; then
+        printf "    ├─ Web UI:   ${C_GREEN}Running${C_RESET} at ${C_CYAN}%s${C_RESET}\n" "$(get_ui_url)"
+    elif [[ "$enabled" == "true" ]]; then
+        printf "    ├─ Web UI:   ${C_RED}Enabled, but not running${C_RESET}\n"
+    else
+        printf "    ├─ Web UI:   Off\n"
+    fi
+    printf "    ├─ Mode:     ${C_WHITE}%s${C_RESET}\n" "${mode:-lan}"
+    printf "    └─ Domain:   ${C_WHITE}%s${C_RESET}\n\n" "${domain:-not set}"
+    
+    menu_option "1" "Start Web UI" ""
+    menu_option "2" "Stop Web UI" "The background service for limits and DDNS keeps running"
+    if [[ "$mode" == "https" ]]; then
+        menu_option "3" "Back to HTTP" "Local network only"
+    else
+        menu_option "3" "Set up HTTPS" "Needs a domain and port 80 from the internet"
+    fi
+    menu_option "4" "Configure DDNS" "For the WireGuard endpoint"
+    menu_option "B" "Back" ""
+    ui_menu_footer
 }
 
 screen_webui_settings() {
     while true; do
-        show_banner
-        section "Web UI Settings"
-        
         local enabled=$(db_get_config web_ui_enabled)
         local mode=$(db_get_config web_ui_mode)
         local domain=$(db_get_config ssl_domain)
+        local running=false; ui_container_running && running=true
         
-        printf "\n  ${C_BOLD}Current Status:${C_RESET}\n"
-        [[ "$enabled" == "true" ]] && printf "  ├─ Enabled:  ${C_GREEN}Yes${C_RESET}\n" || printf "  ├─ Enabled:  ${C_RED}No${C_RESET}\n"
-        printf "  ├─ Mode:     ${C_WHITE}%s${C_RESET}\n" "${mode:-not set}"
-        printf "  └─ Domain:   ${C_WHITE}%s${C_RESET}\n\n" "${domain:-not set}"
-        
-        menu_option "1" "Enable Web UI" ""
-        menu_option "2" "Disable Web UI" ""
-        menu_option "3" "Configure DDNS" "For WireGuard endpoint"
-        menu_option "B" "Back" ""
-        
-        printf "\n${C_CYAN}❯${C_RESET} "
-        local c=$(read_key)
-        case "${c^^}" in
+        ui_menu draw_webui_settings
+        case "${KEY^^}" in
             1)
-                db_set_config "web_ui_enabled" "true"
-                db_set_config "web_ui_mode" "lan"
-                log_success "Web UI enabled. Restart required."
+                if web_ui_enable; then
+                    log_success "Web UI is running."
+                    [[ "$(db_query "SELECT COUNT(*) FROM users;")" == "0" ]] &&
+                        log_warn "There is no login yet. Create one with: samnet --reset-password"
+                else
+                    log_error "The Web UI did not start. See the messages above."
+                fi
                 wait_key
                 ;;
             2)
-                db_set_config "web_ui_enabled" "false"
-                docker stop samnet-wg-ui samnet-ui &>/dev/null || true
-                log_success "Web UI disabled."
+                if web_ui_disable; then log_success "Web UI stopped."; else log_error "The Web UI could not be stopped."; fi
                 wait_key
                 ;;
             3)
-                run_ddns_wizard
+                if [[ "$mode" == "https" ]]; then
+                    db_set_config "web_ui_mode" "lan"
+                    if web_ui_enable; then log_success "The Web UI uses HTTP now."; else log_error "The Web UI did not start."; fi
+                elif web_ui_https; then
+                    log_success "The Web UI uses HTTPS now."
+                elif [[ "$(db_get_config web_ui_mode)" == "https" ]]; then
+                    log_error "The Web UI did not start with HTTPS. Going back to HTTP."
+                    db_set_config "web_ui_mode" "lan"
+                    [[ "$running" != "true" ]] || web_ui_enable
+                fi
                 wait_key
                 ;;
-            B|G) return ;;
+            4) configure_ddns ;;
+            B|$'\x1b') return ;;
             Q) cleanup_exit 0 ;;
         esac
     done
 }
-
-screen_about() {
-    show_banner
-    section "About SamNet-WG"
-    
-    draw_box "Mission" \
-        "Production-grade, self-hosted WireGuard platform." \
-        "No cloud. No tracking. Just reliability."
-    
-    printf "\n  ${C_BOLD}Links${C_RESET}\n"
-    printf "  └─ GitHub: ${C_CYAN}github.com/samnet-wg${C_RESET}\n"
-    printf "\n  Version: %s\n" "$VERSION"
-    
-    wait_key
-}
-
-# Consolidating redundant uninstall...
 
 # ══════════════════════════════════════════════════════════════════════════════
 # 9. HELPER OPERATIONS
 # ══════════════════════════════════════════════════════════════════════════════
 
-# Consolidating stubs...
-
-archive_stale() {
-    local count=$(get_stale_peer_count)
-    [[ "$count" -eq 0 ]] && { log_info "No stale peers"; wait_key; return; }
-    confirm "Archive $count stale peers?" && log_success "Archived." || log_info "Cancelled."
-    wait_key
+# ok, missing (no file, or empty), unset (peers but no network settings), busy or corrupt
+db_health() {
+    local out
+    [[ -s "$DB_PATH" ]] || { echo "missing"; return; }
+    if ! out=$(db_query "PRAGMA quick_check(1);" 2>&1) || [[ "$out" != "ok" ]]; then
+        if [[ "$out" == *locked* || "$out" == *busy* ]]; then echo "busy"; else echo "corrupt"; fi
+    elif ! out=$(db_query "SELECT CASE WHEN (SELECT COUNT(*) FROM system_config WHERE key IN ('listen_port','subnet_cidr') AND value<>'') = 2 THEN 'ok'
+                                  WHEN (SELECT COUNT(*) FROM peers) > 0 THEN 'unset' ELSE 'missing' END FROM (SELECT COUNT(*) FROM peers);" 2>&1); then
+        if [[ "$out" == *locked* || "$out" == *busy* ]]; then echo "busy"; else echo "missing"; fi
+    else echo "$out"; fi
 }
 
-list_peers() {
-    show_banner
-    section "All Peers"
-    printf "  ${C_DIM}Subnet:${C_RESET} ${C_WHITE}%s${C_RESET}\n" "$(db_get_config subnet_cidr)"
-    printf "\n  ${C_BOLD}%-20s %-18s %-8s${C_RESET}\n" "NAME" "IP" "STATUS"
-    
-    scan_peers | \
-    while IFS='|' read -r n ip src s; do
-        [[ "$s" == "ACTIVE" ]] && printf "  %-20s %-18s ${C_GREEN}%s${C_RESET}\n" "$n" "$ip" "$s" \
-                                || printf "  %-20s %-18s ${C_RED}%s${C_RESET}\n" "$n" "$ip" "$s"
-    done
+# Used by the validator, the troubleshooter and the repair wizard. Changes nothing.
+# Prints one line per check: ok|TEXT  or  bad|TEXT|FIX_FUNCTION|ADVICE
+health_checks() {
+    local db have want off live
+    db=$(db_health)
+    case "$db" in
+        ok)   echo "ok|Database" ;;
+        busy) echo "bad|The database is locked by another program||Wait a minute and try again" ;;
+        unset) echo "bad|The database has no network settings||Run the Repair Wizard" ;;
+        *)    echo "bad|The database is $db||Restore a backup (Peers > Maintenance) or run the Repair Wizard" ;;
+    esac
 
-    wait_key
+    if [[ ! -f "$WG_CONF" ]]; then
+        echo "bad|WireGuard is not configured||Run Install from the main menu"
+        return
+    fi
+    have=$(awk 'tolower($0) ~ /^[ \t]*publickey[ \t]*=/ { sub(/^[^=]*=[ \t]*/, ""); sub(/[ \t\r]+$/, ""); print }' "$WG_CONF" | sort)
+    if [[ -z "$(conf_get "$WG_CONF" PrivateKey)" || -z "$(conf_get "$WG_CONF" ListenPort)" ]] || ! valid_ipv4 "$(conf_ipv4 "$WG_CONF")" ||
+       [[ "$(grep -c '^[[:space:]]*\[[Pp]eer\]' "$WG_CONF")" != "$(grep -c . <<< "$have")" ]]; then
+        echo "bad|wg0.conf is damaged, WireGuard would not start with it|fix_peers_sync|Run the Repair Wizard"
+    else
+        echo "ok|WireGuard config"
+    fi
+
+    if ! wg_is_up; then
+        echo "bad|WireGuard is not running|ensure_wg_up|See: journalctl -u wg-quick@wg0"
+    else
+        echo "ok|WireGuard interface"
+        if [[ "$db" == "ok" ]]; then
+            want=$(db_query "SELECT public_key FROM peers WHERE COALESCE(disabled,0)=0;" | sort)
+            off=$(db_query "SELECT public_key FROM peers WHERE disabled=1;" | sort)
+            live=$(wg show wg0 peers | sort)
+            if grep -q . < <(comm -23 <(echo "$want") <(echo "$live"); comm -12 <(echo "$off") <(echo "$live")
+                             comm -23 <(echo "$want") <(echo "$have"); comm -12 <(echo "$off") <(echo "$have")); then
+                echo "bad|The peers in the database and in WireGuard differ|fix_peers_sync|Run the Repair Wizard"
+            else
+                echo "ok|Peers are in step"
+            fi
+        fi
+    fi
+
+    if ! nft list table ip samnet-nat &>/dev/null; then
+        echo "bad|NAT rules are missing, clients have no internet|apply_firewall|Run the Repair Wizard"
+    elif [[ "$(sysctl -n net.ipv4.ip_forward 2>/dev/null)" != "1" ]]; then
+        echo "bad|IP forwarding is off, clients have no internet|apply_firewall|Run the Repair Wizard"
+    else
+        echo "ok|NAT and forwarding"
+    fi
+    if [[ "$(db_get_config firewall_mode 2>/dev/null)" == "samnet" ]]; then
+        if nft list table inet samnet-ports &>/dev/null; then echo "ok|Port filter"
+        else echo "bad|The port filter is not loaded, all ports are open|apply_firewall|Run the Repair Wizard"; fi
+    fi
+
+    if api_is_deployed; then
+        if ! docker info &>/dev/null; then
+            echo "bad|Docker is not running|fix_docker|See: journalctl -u docker"
+        else
+            if curl -sf --max-time 3 "$(get_api_url)/health/live" &>/dev/null; then echo "ok|API"
+            else echo "bad|The API does not answer|start_api_container|See: docker logs samnet-wg-api"; fi
+            if [[ "$(db_get_config web_ui_enabled 2>/dev/null)" == "true" ]]; then
+                if ui_container_running; then echo "ok|Web UI"
+                else echo "bad|The Web UI is not running|start_ui_container|See: docker logs samnet-wg-ui"; fi
+            fi
+        fi
+    fi
+
+    if curl -s --max-time 4 -o /dev/null https://github.com 2>/dev/null; then echo "ok|Internet and DNS"
+    else echo "bad|No internet access or DNS||Check the network settings of this server"; fi
 }
 
-# Alias for menu compatibility
-list_peers_screen() {
-    list_peers
+# Servers without Docker, or where the API was never set up, are complete too.
+api_is_deployed() {
+    command -v docker &>/dev/null || return 1
+    [[ "$(db_get_config web_ui_enabled 2>/dev/null)" == "true" ]] || docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx "samnet-wg-api" ||
+        { ! docker info &>/dev/null && [[ -n "$(db_get_config api_port 2>/dev/null)" ]]; }
 }
+
+fix_docker() { systemctl start docker && docker info &>/dev/null; }
+fix_peers_sync() { PEER_ERR=""; reconcile_db_with_files; write_wg_conf && wg_apply; }
 
 run_dry_validator() {
-    show_banner
-    section "Dry-Run Validator"
-    log_info "Checking..."
+    ui_draw_header_mini "Validate"
+    log_info "Checking. Nothing is changed..."
+    printf "\n"
     
-    local checks=(
-        "WG module:lsmod 2>/dev/null | grep -q wireguard"
-        "Database:test -f $DB_PATH"
-        "Docker:systemctl is-active --quiet docker"
-    )
-    for check in "${checks[@]}"; do
-        local name="${check%%:*}"
-        local cmd="${check#*:}"
-        printf "  %s..." "$name"
-        eval "$cmd" &>/dev/null && printf " ${C_GREEN}✔${C_RESET}\n" || printf " ${C_RED}✘${C_RESET}\n"
-    done
+    local state text fix advice bad=0
+    while IFS='|' read -r state text fix advice; do
+        if [[ "$state" == "ok" ]]; then
+            log_success "$text"
+        else
+            printf "    ${T_RED}✗${T_RESET} %s\n      ${T_DIM}%s${T_RESET}\n" "$text" "$advice"
+            bad=$((bad+1))
+        fi
+    done < <(health_checks)
+    
+    printf "\n"
+    if [[ $bad -eq 0 ]]; then log_success "Everything looks good."; else log_warn "$bad problem(s) found. The Troubleshooter can fix most of them."; fi
     wait_key
 }
 
@@ -3890,72 +3281,44 @@ run_repair() {
     run_repair_wizard
 }
 
-secrets_health() {
-    show_banner
-    section "Secrets Health"
-    [[ -f /var/lib/samnet-wg/master.key ]] && log_success "Master key exists" || log_error "Master key missing"
-    [[ -f /etc/wireguard/privatekey ]] && log_success "WG key exists" || log_error "WG key missing"
-    wait_key
-}
-
 view_audit() {
-    show_banner
-    section "Audit Log"
-    sqlite3 "$DB_PATH" "SELECT datetime(created_at), action, substr(details,1,30) FROM audit_logs ORDER BY created_at DESC LIMIT 10;" 2>/dev/null || log_warn "No logs"
-    wait_key
-}
-
-rotate_token() {
-    confirm "Rotate bootstrap token?" || return
-    log_success "Token: $(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 32)"
-    wait_key
-}
-
-check_health() {
-    show_banner
-    section "Health Check"
-    curl -sf $(get_api_url)/health/live &>/dev/null && log_success "Live: OK" || log_error "Live: FAIL"
-    curl -sf $(get_api_url)/health/ready &>/dev/null && log_success "Ready: OK" || log_error "Ready: FAIL"
+    ui_draw_header_mini "Audit Log"
+    local rows
+    if ! rows=$(db_query "SELECT datetime(created_at, 'localtime') || '  ' || printf('%-18s', action) || ' ' || COALESCE(target,'') || CASE WHEN COALESCE(details,'') IN ('','CLI') THEN '' ELSE '  ' || substr(details,1,40) END FROM audit_logs ORDER BY id DESC LIMIT 15;" 2>/dev/null); then
+        log_error "The database cannot be read."
+    elif [[ -z "$rows" ]]; then
+        log_info "No entries yet."
+    else
+        # Targets can come from failed logins, so never print control characters.
+        printf '%s\n' "$rows" | tr -d '\000-\010\013-\037\177' | sed 's/^/    /'
+    fi
     wait_key
 }
 
 tail_logs() {
-    show_banner
-    section "Recent Logs"
-    journalctl -u wg-quick@wg0 -u docker --no-pager -n 15 2>/dev/null | sed 's/\(key\|password\|token\)=[^ ]*/\1=***REDACTED***/gi' || log_warn "No logs"
-    wait_key
-}
-
-firewall_diff() {
-    show_banner
-    section "Firewall Rules"
-    nft list ruleset 2>/dev/null | head -30 || log_warn "nft not available"
+    ui_draw_header_mini "Recent Logs"
+    local out
+    out=$({ journalctl -u wg-quick@wg0 -u docker --no-pager --no-hostname -n 15
+            command -v docker &>/dev/null && docker logs --tail 15 samnet-wg-api 2>&1; } 2>/dev/null | hide_secrets | cut -c1-200)
+    if [[ -n "$out" ]]; then printf '%s\n' "$out"; else log_warn "No log entries found."; fi
     wait_key
 }
 
 quick_bench() {
-    show_banner
-    section "Quick Benchmark"
+    ui_draw_header_mini "Quick Benchmark"
     
-    local start=$(date +%s%N)
-    sqlite3 "$DB_PATH" "SELECT COUNT(*) FROM peers;" &>/dev/null
-    local end=$(date +%s%N)
-    printf "  DB Query: %d ms\n" "$(( (end - start) / 1000000 ))"
-    
-    local api=$(curl -o /dev/null -s -w '%{time_total}' $(get_api_url)/health/live 2>/dev/null || echo "N/A")
-    printf "  API: %s s\n" "$api"
-    wait_key
-}
-
-export_diag() {
-    local out="/tmp/samnet-diag-$(date +%Y%m%d-%H%M%S).tar.gz"
-    local tmp=$(mktemp)
-    uname -a > "$tmp/system.txt" 2>/dev/null
-    wg show > "$tmp/wg.txt" 2>/dev/null
-    nft list ruleset > "$tmp/fw.txt" 2>/dev/null
-    tar -czf "$out" -C "$tmp" . 2>/dev/null
-    rm -rf "$tmp"
-    log_success "Exported: $out"
+    local start=$(date +%s%N) end api
+    if db_query "SELECT COUNT(*) FROM peers;" &>/dev/null; then
+        end=$(date +%s%N)
+        printf "  Database: %d ms\n" "$(( (end - start) / 1000000 ))"
+    else
+        printf "  Database: not readable\n"
+    fi
+    if api=$(curl -f -o /dev/null -s --max-time 5 -w '%{time_total}' "$(get_api_url)/health/live" 2>/dev/null); then
+        printf "  API:      %s s\n" "$api"
+    else
+        printf "  API:      not running\n"
+    fi
     wait_key
 }
 
@@ -3968,27 +3331,22 @@ readonly SNAPSHOT_DIR="/var/lib/samnet-wg/snapshots"
 
 # Session Lock
 acquire_session_lock() {
-    if [[ -f "$LOCK_FILE" ]]; then
-        local pid=$(cat "$LOCK_FILE" 2>/dev/null)
-        if kill -0 "$pid" 2>/dev/null; then
-            log_error "Another session running (PID: $pid)"
-            exit 1
-        fi
-        rm -f "$LOCK_FILE"
+    # The kernel drops this lock when the program ends, so it is never stale.
+    exec {SESSION_FD}>>"$LOCK_FILE" || return 1
+    if ! flock -n "$SESSION_FD"; then
+        log_error "Another session is running (PID: $(cat "$LOCK_FILE" 2>/dev/null))"
+        exit 1
     fi
     echo $$ > "$LOCK_FILE"
-    trap 'rm -f "$LOCK_FILE"; cleanup_exit 0' EXIT
 }
 
-release_session_lock() { rm -f "$LOCK_FILE"; }
-
-# Command Palette (/ or Ctrl+P)
+# Command Palette (/ or P)
 declare -a PALETTE_ACTIONS=(
     "status|Status Dashboard|screen_status"
     "peers|Manage Peers|screen_peers"
     "create|Create Peer|add_peer_wizard"
-    "install|Run Installation|do_install"
-    "repair|Run Repair|run_repair_wizard"
+    "install|Install Menu|screen_install"
+    "repair|Repair Wizard|run_repair_wizard"
     "diag|Export Diagnostics|export_diagnostics_bundle"
     "trouble|Troubleshooter|run_troubleshooter"
     "fwdiff|Firewall Diff|firewall_diff_viewer"
@@ -3996,512 +3354,444 @@ declare -a PALETTE_ACTIONS=(
     "health|Health Check|check_health"
     "logs|Recent Logs|tail_logs"
     "audit|Audit Log|view_audit"
-    "about|About SamNet|screen_about"
+    "about|About SamNet|show_about_screen"
     "quit|Exit|cleanup_exit 0"
 )
 
+# Enter runs the marked entry, so nothing listed above may change the system
+# without asking first.
 show_command_palette() {
-    local filter=""
+    local filter="" action key label cmd selected count
     while true; do
-        show_banner
-        section "Command Palette"
-        printf "\n  ${C_DIM}Type to filter, Enter to select, Esc to close${C_RESET}\n\n"
+        ui_draw_header_mini "Command Palette"
+        printf "\n  ${C_DIM}Type to filter, Enter to run the marked entry, Esc to close${C_RESET}\n\n"
         printf "  ${C_CYAN}❯${C_RESET} ${C_WHITE}%s${C_RESET}${C_DIM}█${C_RESET}\n\n" "$filter"
         
-        local count=0
+        selected="" count=0
         for action in "${PALETTE_ACTIONS[@]}"; do
             IFS='|' read -r key label cmd <<< "$action"
-            if [[ -z "$filter" || "$key" == *"$filter"* || "${label,,}" == *"${filter,,}"* ]]; then
-                printf "  ${C_CYAN}%-10s${C_RESET} %s\n" "$key" "$label"
-                ((count++))
-                [[ $count -ge 8 ]] && break
+            [[ "$key" == *"${filter,,}"* || "${label,,}" == *"${filter,,}"* ]] || continue
+            count=$((count+1))
+            [[ $count -eq 1 ]] && selected="$cmd"
+            if [[ $count -le 8 ]]; then
+                printf " %s${C_CYAN}%-10s${C_RESET} %s\n" "$([[ $count -eq 1 ]] && echo ">" || echo " ")" "$key" "$label"
             fi
         done
+        [[ $count -eq 0 ]] && printf "  ${C_DIM}No match${C_RESET}\n"
+        [[ $count -gt 8 ]] && printf "  ${C_DIM}... and %d more${C_RESET}\n" $((count-8))
         
         show_footer "[Enter] Run  [Esc] Cancel"
         
-        IFS= read -rsn1 key
+        IFS= read -rsn1 key || return
         case "$key" in
-            $'\x1b') return ;;
+            $'\x1b') read -rsn2 -t 0.05 key; return ;; # also swallows the rest of an arrow key
             $'\x7f'|$'\b') filter="${filter%?}" ;;
-            '') 
-                for action in "${PALETTE_ACTIONS[@]}"; do
-                    IFS='|' read -r k l cmd <<< "$action"
-                    if [[ -z "$filter" || "$k" == *"$filter"* || "${l,,}" == *"${filter,,}"* ]]; then
-                        eval "$cmd"
-                        return
-                    fi
-                done
-                ;;
-            *) filter+="$key" ;;
+            '') if [[ -n "$selected" ]]; then $selected; return; fi ;;
+            [[:print:]]) filter+="$key" ;;
         esac
     done
 }
 
+# Filter: removes keys, passwords and public IP addresses from text.
+hide_secrets() {
+    sed -E \
+        -e 's#(^|[^A-Za-z0-9+/])[A-Za-z0-9+/]{42,43}=?($|[^A-Za-z0-9+/=])#\1[KEY]\2#g' \
+        -e 's#(^|[^A-Za-z0-9+/])[A-Za-z0-9+/]{42,43}=?($|[^A-Za-z0-9+/=])#\1[KEY]\2#g' \
+        -e 's/((key|password|passwd|token|secret)[A-Za-z_]*"?[[:space:]]*[=:][[:space:]]*)("[^"]*"|[^[:space:],&]+)/\1[HIDDEN]/gI' \
+        -e 's/([0-9a-f]{2}:){5}[0-9a-f]{2}/[MAC]/gI' \
+        -e 's/(^|[^0-9a-f:])[23][0-9a-f]{3}:[0-9a-f:]*[0-9a-f:]/\1[PUBLIC-IPV6]/gI' |
+    awk '{
+        out = ""
+        while (match($0, /[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/)) {
+            ip = substr($0, RSTART, RLENGTH); split(ip, o, ".")
+            private = o[1] == 10 || o[1] == 127 || o[1] == 0 || o[1] >= 224 || (o[1] == 192 && o[2] == 168) ||
+                (o[1] == 172 && o[2] >= 16 && o[2] <= 31) || (o[1] == 169 && o[2] == 254) || (o[1] == 100 && o[2] >= 64 && o[2] <= 127)
+            out = out substr($0, 1, RSTART - 1) (private ? ip : "[PUBLIC-IP]")
+            $0 = substr($0, RSTART + RLENGTH)
+        }
+        print out $0
+    }'
+}
+
 # Diagnostics Bundle Generator
 export_diagnostics_bundle() {
-    show_banner
-    section "Export Diagnostics Bundle"
+    ui_draw_header_mini "Export Diagnostics Bundle"
     
-    local snap_id=$(date +%Y%m%d-%H%M%S)
-    local outfile="/tmp/samnet-diag-${snap_id}.tar.gz"
+    local id outfile dir f key
+    id=$(date +%Y%m%d-%H%M%S)
+    outfile="${HOME:-/root}/samnet-diag-$id.tar.gz"
+    dir=$(mktemp -d) || { log_error "Cannot create a temporary folder."; wait_key; return 1; }
+    log_info "Collecting..."
     
-    log_info "Generating sanitized bundle (ID: $snap_id)..."
+    {
+        echo "Version: $SAMNET_VERSION"; echo "Created: $(date -Iseconds)"; uname -srm
+        grep '^PRETTY_NAME=' /etc/os-release; echo; df -h; echo; free -h
+    } > "$dir/system.txt" 2>/dev/null
+    { ip addr; echo; ip route; } > "$dir/network.txt" 2>&1
+    wg show > "$dir/wireguard.txt" 2>&1
+    { nft list ruleset; echo; iptables -S; iptables -t nat -S; } > "$dir/firewall.txt" 2>&1
+    {
+        echo "database: $(db_health)"
+        for key in firewall_mode listen_port subnet_cidr mtu dns_server api_port web_ui_enabled web_ui_mode; do
+            echo "$key: $(db_get_config "$key")"
+        done
+        db_query "SELECT 'peers: ' || COUNT(*) || ', disabled: ' || COALESCE(SUM(disabled=1),0) FROM peers; SELECT 'users: ' || COUNT(*) FROM users;"
+    } > "$dir/samnet.txt" 2>&1
+    health_checks > "$dir/checks.txt" 2>&1
+    {
+        systemctl status wg-quick@wg0 --no-pager -n 0; echo
+        journalctl -u wg-quick@wg0 --no-pager --no-hostname -n 100
+    } > "$dir/wg-service.txt" 2>&1
+    if command -v docker &>/dev/null; then
+        { docker ps -a --filter name=samnet; echo; docker logs --tail 100 samnet-wg-api; } > "$dir/docker.txt" 2>&1
+    fi
     
-    local tmpdir=$(mktemp -d)
-    
-    # System info
-    uname -a > "$tmpdir/system.txt" 2>/dev/null
-    cat /etc/os-release > "$tmpdir/os.txt" 2>/dev/null
-    df -h > "$tmpdir/disk.txt" 2>/dev/null
-    free -h > "$tmpdir/memory.txt" 2>/dev/null
-    
-    # Network (sanitized)
-    ip addr | sed 's/ether [^ ]*/ether XX:XX:XX:XX:XX:XX/g' > "$tmpdir/network.txt" 2>/dev/null
-    ip route > "$tmpdir/routes.txt" 2>/dev/null
-    
-    # WireGuard (sanitized - remove keys)
-    wg show 2>/dev/null | sed 's/\(private\|public\|preshared\) key:.*/\1 key: ***REDACTED***/gi' > "$tmpdir/wireguard.txt"
-    
-    # Firewall
-    nft list ruleset > "$tmpdir/firewall.txt" 2>/dev/null
-    
-    # Firewall mode and ports config
-    echo "firewall_mode=$(db_get_config firewall_mode)" > "$tmpdir/firewall_config.txt"
-    echo "listen_port=$(db_get_config listen_port)" >> "$tmpdir/firewall_config.txt"
-    [[ -f /etc/samnet-ports.nft ]] && cp /etc/samnet-ports.nft "$tmpdir/samnet-ports.nft"
-    [[ -f /etc/nftables.conf ]] && cp /etc/nftables.conf "$tmpdir/nftables.conf"
-    
-    # Services
-    systemctl status wg-quick@wg0 > "$tmpdir/wg-status.txt" 2>/dev/null
-    docker ps -a > "$tmpdir/docker.txt" 2>/dev/null
-    
-    # Logs (sanitized)
-    journalctl -u wg-quick@wg0 --no-pager -n 100 2>/dev/null | \
-        sed 's/\(key\|password\|token\|secret\)=[^ ]*/\1=***REDACTED***/gi' > "$tmpdir/logs.txt"
-    
-    # DB stats (no sensitive data)
-    [[ -f "$DB_PATH" ]] && sqlite3 "$DB_PATH" "SELECT 'peers', COUNT(*) FROM peers UNION SELECT 'users', COUNT(*) FROM users;" > "$tmpdir/db_stats.txt" 2>/dev/null
-    
-    # Manifest
-    echo "SamNet Diagnostics Bundle" > "$tmpdir/MANIFEST.txt"
-    echo "ID: $snap_id" >> "$tmpdir/MANIFEST.txt"
-    echo "Created: $(date -Iseconds)" >> "$tmpdir/MANIFEST.txt"
-    echo "Version: $VERSION" >> "$tmpdir/MANIFEST.txt"
-    
-    tar -czf "$outfile" -C "$tmpdir" . 2>/dev/null
-    rm -rf "$tmpdir"
-    
-    log_success "Bundle created!"
-    printf "\n  ${C_BOLD}File:${C_RESET} ${C_WHITE}%s${C_RESET}\n" "$outfile"
-    printf "  ${C_BOLD}ID:${C_RESET}   ${C_CYAN}%s${C_RESET}\n" "$snap_id"
-    printf "\n  ${C_DIM}Safe to share - all secrets redacted${C_RESET}\n"
+    for f in "$dir"/*.txt; do hide_secrets < "$f" > "$f.clean" && mv -f "$f.clean" "$f"; done
+    if ( umask 077; tar -czf "$outfile" -C "$dir" . ); then
+        log_success "Bundle created: $outfile"
+        log_info "Keys, passwords and public IP addresses were removed."
+        log_info "Logs can contain peer names. Look through the files before you share them."
+    else
+        log_error "The bundle could not be written to $outfile"
+    fi
+    rm -rf "${dir:?}"
     wait_key
 }
 
 # Troubleshooter Wizard
 run_troubleshooter() {
-    show_banner
-    section "Troubleshooter Wizard"
-    
-    log_info "Running diagnostic checks..."
+    ui_draw_header_mini "Troubleshooter"
+    log_info "Running checks..."
     printf "\n"
     
-    local issues=()
-    
-    # Check WireGuard
-    if ! systemctl is-active --quiet wg-quick@wg0; then
-        issues+=("WG|WireGuard not running|systemctl start wg-quick@wg0")
-    fi
-    
-    # Check interface
-    if ! ip link show wg0 &>/dev/null; then
-        issues+=("NET|wg0 interface missing|systemctl restart wg-quick@wg0")
-    fi
-    
-    # Check firewall
-    if ! nft list ruleset 2>/dev/null | grep -q "masquerade"; then
-        issues+=("FW|NAT rules missing|nft -f /etc/nftables.conf")
-    fi
-    
-    # Check firewall mode consistency
-    local fw_mode=$(db_get_config "firewall_mode")
-    if [[ "$fw_mode" == "samnet" ]]; then
-        if ! nft list table inet samnet-ports &>/dev/null; then
-            issues+=("FW|samnet-ports table missing|samnet --apply-firewall")
-        fi
-    fi
-    
-    # Check Docker
-    if ! systemctl is-active --quiet docker; then
-        issues+=("DOCKER|Docker not running|systemctl start docker")
-    fi
-    
-    # Check API
-    if ! curl -sf $(get_api_url)/health/live &>/dev/null; then
-        issues+=("API|API not responding|docker restart samnet-wg-api")
-    fi
-    
-    # Check DNS
-    if ! curl -sf --max-time 3 https://google.com &>/dev/null; then
-        issues+=("DNS|No internet/DNS|Check network config")
-    fi
-    
+    local issues issue state text fix advice n=0 fixes=()
+    mapfile -t issues < <(health_checks | grep '^bad|')
     if [[ ${#issues[@]} -eq 0 ]]; then
-        log_success "All checks passed! No issues detected."
-    else
-        log_warn "Found ${#issues[@]} issue(s):"
-        printf "\n"
-        
-        local i=1
-        for issue in "${issues[@]}"; do
-            IFS='|' read -r code desc fix <<< "$issue"
-            printf "  ${C_RED}%d.${C_RESET} [%s] %s\n" "$i" "$code" "$desc"
-            printf "     ${C_DIM}Fix: %s${C_RESET}\n\n" "$fix"
-            ((i++))
-        done
-        
-        if confirm "Auto-fix all issues?"; then
-            for issue in "${issues[@]}"; do
-                IFS='|' read -r code desc fix <<< "$issue"
-                log_info "Fixing: $desc..."
-                if eval "$fix"; then
-                    log_success "Applied: $fix"
-                else
-                    log_error "Failed to fix: $desc"
-                fi
-            done
-            log_success "Fixes applied. Re-run to verify."
+        log_success "All checks passed. No problems found."
+        wait_key
+        return
+    fi
+    
+    log_warn "Found ${#issues[@]} problem(s):"
+    printf "\n"
+    for issue in "${issues[@]}"; do
+        IFS='|' read -r state text fix advice <<< "$issue"
+        n=$((n+1))
+        printf "  ${C_RED}%d.${C_RESET} %s\n" "$n" "$text"
+        if [[ -z "$fix" ]]; then
+            printf "     ${C_DIM}You need to do this: %s${C_RESET}\n\n" "$advice"
+        else
+            printf "     ${C_DIM}Can be fixed here${C_RESET}\n\n"
+            [[ " ${fixes[*]} " == *" $fix "* ]] || fixes+=("$fix")
         fi
+    done
+    
+    if [[ ${#fixes[@]} -eq 0 ]] || ! confirm "Fix what can be fixed here?"; then
+        wait_key
+        return
+    fi
+    printf "\n"
+    PEER_ERR=""
+    for fix in "${fixes[@]}"; do "$fix" || log_error "A fix did not work. ${PEER_ERR:-}"; done
+    
+    printf "\n"
+    log_info "Checking again..."
+    mapfile -t issues < <(health_checks | grep '^bad|')
+    if [[ ${#issues[@]} -eq 0 ]]; then
+        log_success "All problems are fixed."
+    else
+        log_warn "${#issues[@]} problem(s) left:"
+        for issue in "${issues[@]}"; do
+            IFS='|' read -r state text fix advice <<< "$issue"
+            printf "    - %s\n      ${C_DIM}%s${C_RESET}\n" "$text" "$advice"
+        done
     fi
     wait_key
 }
 
-# Firewall Diff Viewer
+# Compares the rules that the settings ask for with the loaded ones.
 firewall_diff_viewer() {
-    show_banner
-    section "Firewall Diff Viewer"
+    local mode diff c snap
+    ui_draw_header_mini "Firewall Check"
+    mode=$(get_firewall_mode)
+    printf "  Mode: ${C_CYAN}%s${C_RESET}\n\n" "$mode"
     
-    local snap_id=$(date +%s | tail -c 5)
-    printf "  ${C_DIM}Snapshot ID: %s${C_RESET}\n\n" "$snap_id"
-    
-    # Show firewall mode
-    local mode=$(db_get_config "firewall_mode")
-    printf "  ${C_BOLD}Firewall Mode:${C_RESET} ${C_CYAN}%s${C_RESET}\n\n" "${mode:-not set}"
-    
-    log_info "Comparing planned vs applied rules..."
-    printf "\n"
-    
-    # Get current applied rules
-    local applied=$(nft list ruleset 2>/dev/null)
-    
-    printf "  ${C_BOLD}Applied Tables:${C_RESET}\n"
-    nft list tables 2>/dev/null | while read line; do
-        printf "  ${C_DIM}│${C_RESET} %s\n" "$line"
-    done
-    
-    printf "\n  ${C_BOLD}Config Files:${C_RESET}\n"
-    if [[ -f /etc/nftables.conf ]]; then
-        printf "  ${C_GREEN}●${C_RESET} /etc/nftables.conf (%d bytes)\n" "$(wc -c < /etc/nftables.conf)"
-    else
-        printf "  ${C_RED}●${C_RESET} /etc/nftables.conf - Missing!\n"
-    fi
-    
-    if [[ -f /etc/samnet-ports.nft ]]; then
-        printf "  ${C_GREEN}●${C_RESET} /etc/samnet-ports.nft (%d bytes)\n" "$(wc -c < /etc/samnet-ports.nft)"
-    else
-        printf "  ${C_DIM}●${C_RESET} /etc/samnet-ports.nft - Not created\n"
-    fi
-    
-    # Show open ports if in samnet mode
-    if [[ "$mode" == "samnet" ]] && nft list table inet samnet-ports &>/dev/null; then
-        printf "\n  ${C_BOLD}Open Ports (samnet-ports):${C_RESET}\n"
-        nft list chain inet samnet-ports input 2>/dev/null | \
-            grep -E "(tcp|udp) dport" | head -10 | while read line; do
-                printf "  ${C_DIM}│${C_RESET} %s\n" "$line"
-            done
-    fi
-    
-    # Check syntax
-    if [[ -f /etc/nftables.conf ]] && nft -c -f /etc/nftables.conf &>/dev/null; then
-        printf "\n  ${C_GREEN}✔${C_RESET} Config syntax valid\n"
-    elif [[ -f /etc/nftables.conf ]]; then
-        printf "\n  ${C_RED}✘${C_RESET} Config has syntax errors\n"
+    if nft list table ip samnet-nat &>/dev/null; then log_success "NAT rules for the VPN are loaded"
+    else log_error "NAT rules for the VPN are missing, clients have no internet"; fi
+    if [[ "$mode" == "samnet" ]]; then
+        # Lines with "-" are missing, lines with "+" are there twice.
+        diff=$(comm -3 <(fw_user_rules | fw_ports_ruleset | grep -E ' (accept|drop|reject)( |$)' | sed 's/^[ \t]*//' | sort -u) \
+                       <(nft list chain inet samnet-ports input 2>/dev/null | grep -E ' (accept|drop|reject)( |$)' | sed 's/^[ \t]*//' | sort) |
+               sed 's/^\t/+ /; t; s/^/- /')
+        if [[ -z "$diff" ]]; then log_success "The port rules are loaded as planned"
+        else
+            log_warn "The loaded port rules differ (- missing, + double):"
+            sed 's/^/      /' <<< "$diff"
+        fi
+        [[ -s "$FW_PORTS_FILE" ]] || log_error "$FW_PORTS_FILE is missing, so the ports are open after a restart"
     fi
     
     printf "\n"
-    menu_option "A" "Apply config" "(reload from file)"
-    menu_option "S" "Save snapshot" "(backup current)"
+    menu_option "A" "Apply" "Load the planned rules now"
+    menu_option "S" "Save snapshot" "Write all current rules to a file"
     menu_option "B" "Back" ""
-    
     printf "\n${C_CYAN}❯${C_RESET} "
-    local c=$(read_key)
+    c=$(read_key_static)
     case "${c^^}" in
-        A)
-            if confirm "Apply firewall config? (Snap: $snap_id)"; then
-                nft list ruleset > "$SNAPSHOT_DIR/fw-$snap_id.nft" 2>/dev/null
-                apply_firewall && log_success "Applied!" || log_error "Failed"
-            fi
-            wait_key
-            ;;
+        A) printf "\n"; apply_firewall; wait_key ;;
         S)
-            mkdir -p "$SNAPSHOT_DIR"
-            nft list ruleset > "$SNAPSHOT_DIR/fw-$snap_id.nft" 2>/dev/null
-            log_success "Saved: $SNAPSHOT_DIR/fw-$snap_id.nft"
+            snap="$SNAPSHOT_DIR/fw-$(date +%Y%m%d-%H%M%S).nft"
+            if ( umask 077; mkdir -p "$SNAPSHOT_DIR" && nft list ruleset > "$snap" ); then log_success "Saved: $snap"
+            else log_error "Could not write $snap"; fi
             wait_key
             ;;
     esac
 }
 
-# Repair Wizard with Explainable Steps
-run_repair_wizard() {
-    show_banner
-    section "Repair Wizard"
-    
-    log_warn "This will check and repair SamNet components."
-    printf "\n  ${C_BOLD}Repair Checklist:${C_RESET}\n\n"
-    
-    local steps=(
-        "Check database integrity"
-        "Regenerate WireGuard config"
-        "Verify firewall rules"
-        "Restart WireGuard service"
-        "Check Docker containers"
-    )
-    
-    local i=1
-    for step in "${steps[@]}"; do
-        printf "  ${C_DIM}%d.${C_RESET} %s\n" "$i" "$step"
-        ((i++))
+# Fill settings that the database lost, from the files that are still there.
+# Never guesses the firewall: samnet mode only if its port filter already exists.
+settings_from_files() {
+    local f v cidr="" port host="" dns="" client_port=""
+    config_fill() { [[ -z "$2" || -n "$(db_get_config "$1")" ]] || db_set_config "$1" "$2"; }
+
+    v=$(conf_get "$WG_CONF" Address); v="${v%%,*}"; valid_cidr "$v" && cidr="$v"
+    for f in "$CLIENT_DIR"/*.conf; do
+        [[ -e "$f" ]] || continue
+        # Clients made by v1.0.4 and older carry the subnet size.
+        v=$(conf_get "$f" Address); v="${v%%,*}"; [[ -z "$cidr" ]] && valid_cidr "$v" && cidr="$v"
+        v=$(conf_get "$f" Endpoint)
+        if [[ -z "$host" ]] && valid_endpoint_host "${v%:*}"; then host="${v%:*}"; client_port="${v##*:}"; fi
+        [[ -z "$dns" ]] && dns=$(conf_get "$f" DNS)
     done
+    port=$(conf_get "$WG_CONF" ListenPort); port="${port:-$client_port}"
+    [[ -n "$(db_get_config subnet_cidr)" || -n "$cidr" ]] && [[ -n "$(db_get_config listen_port)" || "$port" =~ ^[0-9]{1,5}$ ]] || return 1
+
+    config_fill subnet_cidr "$([[ -n "$cidr" ]] && subnet_network "$cidr")"
+    config_fill listen_port "$port"
+    config_fill mtu "$(conf_get "$WG_CONF" MTU)"
+    config_fill dns_server "$dns"
+    if [[ -z "$(db_get_config endpoint_hostname)" ]]; then
+        if valid_ipv4 "$host"; then config_fill wan_ip "$host"; else config_fill endpoint_hostname "$host"; fi
+    fi
+    if [[ -f /etc/samnet-ports.nft ]] || nft list table inet samnet-ports &>/dev/null; then config_fill firewall_mode samnet
+    else config_fill firewall_mode external; fi
+    if ui_container_running; then config_fill web_ui_enabled true; fi
+    config_fill api_port "$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' samnet-wg-api 2>/dev/null | sed -n 's/^PORT=//p')"
+    unset -f config_fill
+}
+
+# Asks before anything is rebuilt. Returns 1 when the repair must not go on.
+repair_database() {
+    local state="$1" files saved
+    files=$(find "$CLIENT_DIR" -maxdepth 1 -name '*.conf' 2>/dev/null | wc -l)
+    case "$state" in
+        busy) log_error "The database is locked by another program. Try again in a minute."; return 1 ;;
+        unset)
+            # Also the state after a lost database, once the peers were read back in.
+            log_warn "The database has peers, but no network settings."
+            log_info "If limits, expiry dates or the login are gone too, stop here and restore a backup (Peers > Maintenance)."
+            confirm "Take the settings from wg0.conf and the client files?" || return 1
+            settings_from_files && return 0
+            log_error "The subnet or port cannot be found in the files. Run Install from the main menu."
+            return 1 ;;
+        missing) log_warn "The database is missing or empty." ;;
+        corrupt) log_warn "The database is damaged and cannot be read." ;;
+    esac
+    log_info "If you have a backup, stop here and restore it (Peers > Maintenance)."
+    log_info "Without a backup, SamNet can rebuild it from wg0.conf and $files client file(s)."
+    log_info "Lost in that case: Web UI login, data limits, expiry dates, usage and history."
+    confirm "Rebuild the database from the files?" || return 1
+
+    if [[ "$state" == "corrupt" ]]; then
+        saved="$DB_PATH.damaged-$(date +%Y%m%d-%H%M%S)"
+        # The API must not keep writing to the file that is moved away.
+        docker stop samnet-wg-api &>/dev/null
+        mv "$DB_PATH" "$saved" || { log_error "The damaged database could not be moved."; return 1; }
+        rm -f "${DB_PATH:?}-wal" "${DB_PATH:?}-shm"
+        log_info "The damaged file was kept: $saved"
+    fi
+    ensure_db_init
+    if ! settings_from_files; then
+        log_error "The subnet or port cannot be found in the files. Run Install from the main menu."
+        return 1
+    fi
+}
+
+repair_step() { # repair_step TEXT COMMAND [ARGS]
+    log_step "$1"; shift
+    PEER_ERR=""
+    if "$@"; then log_success "Done"; return 0; fi
+    log_error "Failed. ${PEER_ERR:-}"
+    REPAIR_FAILED=$((REPAIR_FAILED+1))
+}
+
+repair_wireguard() {
+    if wg_is_up; then wg_apply; else ensure_wg_up; fi
+}
+
+repair_containers() {
+    docker info &>/dev/null || fix_docker || return 1
+    docker image inspect samnet-wg/api:latest &>/dev/null || build_images || return 1
+    start_api_container || return 1
+    [[ "$(db_get_config web_ui_enabled)" != "true" ]] || start_ui_container
+}
+
+run_repair_wizard() {
+    ui_draw_header_mini "Repair Wizard"
+    local REPAIR_FAILED=0 state
     
-    printf "\n"
+    printf "  This will, in this order:\n"
+    printf "  1. check the database\n  2. bring client files, database and wg0.conf in step\n"
+    printf "  3. restore the startup services and scheduled jobs\n  4. reload the SamNet firewall rules\n"
+    printf "  5. load the config into WireGuard, or start it\n  6. start the API and Web UI, if they are installed\n\n"
+    printf "  ${C_DIM}Peers stay connected. The old wg0.conf is kept as wg0.conf.bak.${C_RESET}\n\n"
     if ! confirm "Proceed with repair?"; then
         log_info "Cancelled."
         wait_key
         return
     fi
-    
     printf "\n"
     
-    # Step 1
-    printf "  ${C_CYAN}[1/5]${C_RESET} Database integrity..."
-    if [[ -f "$DB_PATH" ]] && sqlite3 "$DB_PATH" "PRAGMA integrity_check;" &>/dev/null; then
-        printf " ${C_GREEN}✔${C_RESET}\n"
-    else
-        printf " ${C_YELLOW}⚠${C_RESET} (will reinit)\n"
-        ensure_db_init
+    if [[ ! -f "$WG_CONF" && ! -s /etc/wireguard/privatekey ]]; then
+        log_error "SamNet is not installed on this server. Run Install from the main menu."
+        wait_key
+        return 1
     fi
-    
-    # Step 2
-    printf "  ${C_CYAN}[2/5]${C_RESET} WireGuard config..."
-    write_wg_conf
-    printf " ${C_GREEN}✔${C_RESET}\n"
-    
-    # Step 3
-    printf "  ${C_CYAN}[3/5]${C_RESET} Firewall rules..."
-    apply_firewall &>/dev/null && printf " ${C_GREEN}✔${C_RESET}\n" || printf " ${C_RED}✘${C_RESET}\n"
-    
-    # Step 4
-    printf "  ${C_CYAN}[4/5]${C_RESET} WireGuard service..."
-    ensure_wg_up &>/dev/null
-    printf " ${C_GREEN}✔${C_RESET}\n"
-    # Step 5
-    printf "  ${C_CYAN}[5/5]${C_RESET} Docker containers..."
-    if [[ -f "$INSTALL_DIR/services/docker-compose.yml" ]]; then
-        local api_port=$(db_get_config "api_port")
-        export API_PORT="${api_port:-8766}"
-        docker compose -f "$INSTALL_DIR/services/docker-compose.yml" up -d &>/dev/null
-        printf " ${C_GREEN}✔${C_RESET}\n"
-    else
-        printf " ${C_DIM}skipped${C_RESET}\n"
+    state=$(db_health)
+    if [[ "$state" != "ok" ]] && ! repair_database "$state"; then
+        log_warn "Repair stopped. WireGuard and the firewall were not changed."
+        wait_key
+        return 1
     fi
+    log_success "Database is readable"
+    
+    [[ -f "$WG_CONF" ]] && cp -p "$WG_CONF" "$WG_CONF.bak"
+    repair_step "Peers and wg0.conf" fix_peers_sync
+    repair_step "Startup services and jobs" ensure_system_integration
+    repair_step "Firewall" apply_firewall
+    repair_step "WireGuard" repair_wireguard
+    api_is_deployed && repair_step "API and Web UI" repair_containers
     
     printf "\n"
-    log_success "Repair complete!"
+    if [[ $REPAIR_FAILED -eq 0 ]]; then log_success "Repair complete."
+    else log_warn "Repair finished, but $REPAIR_FAILED step(s) failed. See the messages above."; fi
+    if [[ "$(db_query "SELECT COUNT(*) FROM users;" 2>/dev/null)" == "0" ]] && api_is_deployed; then
+        log_info "Create a new Web UI login with: samnet --reset-password"
+    fi
     wait_key
 }
 
-# Danger Zone Gating
-require_danger_confirmation() {
-    local action="$1"
-    local snap_id=$(date +%s | tail -c 4)
-    
-    printf "\n  ${C_RED}${C_BOLD}⚠ DANGER ZONE ⚠${C_RESET}\n"
-    printf "  ${C_DIM}Action: %s${C_RESET}\n\n" "$action"
-    printf "  To confirm, type: ${C_BOLD}%s${C_RESET}\n" "$snap_id"
-    printf "${C_CYAN}❯${C_RESET} "
-    
-    local input
-    read -r input
-    [[ "$input" == "$snap_id" ]]
+# Watch Mode (low-overhead health dashboard)
+draw_watch() {
+    local online total state
+    ui_draw_header_mini "Watch Mode"
+    if wg_is_up; then status_line "$T_GREEN" "WireGuard" "up"; else status_line "$T_RED" "WireGuard" "down"; fi
+    if api_is_deployed; then
+        if curl -sf --max-time 1 "$(get_api_url)/health/live" &>/dev/null; then status_line "$T_GREEN" "API" "answers"
+        else status_line "$T_RED" "API" "does not answer"; fi
+    fi
+    read -r online total < <(scan_peers | awk -F'|' '{ n++; o += ($4 == "ONLINE") } END { print o+0, n+0 }')
+    status_line "$T_CYAN" "Peers" "$online online of $total"
+    printf "\n"
+    for state in "CPU|$(get_cpu_usage)" "Memory|$(get_mem_usage)" "Disk|$(df -P / 2>/dev/null | awk 'NR==2 {print $5}')"; do
+        online="${state#*|}"; online="${online%%[.,%]*}"
+        [[ "$online" =~ ^[0-9]+$ ]] || continue
+        printf "      ${T_WHITE}%-12s${T_RESET} %s %3d%%\n" "${state%%|*}" "$(ui_bar "$online" 30)" "$online"
+    done
+    ui_draw_footer "Refreshes every 5s   Press any key to go back"
 }
 
-# Watch Mode (low-overhead health dashboard)
-run_watch_mode() {
-    log_info "Entering watch mode (Ctrl+C to exit)..."
-    local interval=5
-    
-    while true; do
-        clear_screen
-        printf "${C_ORANGE}${C_BOLD}SamNet Watch Mode${C_RESET} ${C_DIM}(refresh: ${interval}s)${C_RESET}\n"
-        printf "${C_DIM}$(draw_line '─' 50)${C_RESET}\n\n"
-        
-        # Status row
-        local wg=$(get_wg_status)
-        [[ "$wg" == "ONLINE" ]] && printf "  WG: ${C_GREEN}●${C_RESET} " || printf "  WG: ${C_RED}●${C_RESET} "
-        
-        local docker_ok=$(systemctl is-active docker 2>/dev/null)
-        [[ "$docker_ok" == "active" ]] && printf "Docker: ${C_GREEN}●${C_RESET} " || printf "Docker: ${C_RED}●${C_RESET} "
-        
-        local api_ok=$(curl -sf --max-time 1 $(get_api_url)/health/live &>/dev/null && echo "ok")
-        [[ -n "$api_ok" ]] && printf "API: ${C_GREEN}●${C_RESET}" || printf "API: ${C_RED}●${C_RESET}"
-        printf "\n\n"
-        
-        # Metrics
-        printf "  Peers: ${C_WHITE}%s${C_RESET}  CPU: ${C_WHITE}%s%%${C_RESET}  Mem: ${C_WHITE}%s${C_RESET}\n" \
-            "$(get_peer_count)" "$(get_cpu_usage)" "$(get_mem_usage)"
-        
-        printf "\n${C_DIM}  Ctrl+C to exit${C_RESET}\n"
-        
-        sleep $interval || break
-    done
+run_watch_mode() { until ui_menu draw_watch 5; do :; done; }
+
+ddns_get() { db_query "SELECT COALESCE(json_extract(config, '\$.$1'), '') FROM feature_flags WHERE key='ddns' AND json_valid(config);" 2>/dev/null; }
+
+# ddns_save ENABLED JSON: the row that the API's DDNS worker reads.
+# A client address that came from the old DDNS name is cleared; the worker sets
+# the new one after its first successful update.
+ddns_save() {
+    local old new; old=$(ddns_get domain)
+    [[ "$(ddns_get provider)" == "duckdns" && -n "$old" ]] && old="${old%.duckdns.org}.duckdns.org"
+    db_exec "INSERT OR REPLACE INTO feature_flags (key, enabled, config) VALUES ('ddns', $1, '$(sanitize_input "$2")');" || return 1
+    new=$(ddns_get domain)
+    if [[ -n "$old" && "$new" != "$old" && "$(db_get_config endpoint_hostname)" == "$old" ]]; then db_set_config endpoint_hostname ""; fi
+}
+
+# The worker lives in the API container. A restart makes it check at once.
+ddns_apply() {
+    if docker restart samnet-wg-api &>/dev/null; then
+        log_success "The API was restarted and updates the address within a minute."
+        log_info "Check the result in the Web UI, or in the command palette under Recent Logs."
+    else
+        log_warn "The settings are saved, but DDNS only works while the API container runs."
+        log_info "Start it with: samnet --rebuild"
+    fi
 }
 
 # DDNS Configuration Wizard
 configure_ddns() {
-    show_banner
-    section "DDNS Setup"
+    ui_draw_header_mini "DDNS Setup"
     
-    log_info "Dynamic DNS keeps your VPN accessible if your home IP changes."
+    log_info "Dynamic DNS keeps your VPN reachable when your home IP changes."
     printf "\n"
     
-    # Check current status
-    local current_conf=$(sqlite3 "$DB_PATH" "SELECT config FROM feature_flags WHERE key='ddns';" 2>/dev/null)
-    local enabled=$(sqlite3 "$DB_PATH" "SELECT enabled FROM feature_flags WHERE key='ddns';" 2>/dev/null)
-    
-    if [[ "$enabled" == "1" && -n "$current_conf" ]]; then
-        local prov=$(echo "$current_conf" | jq -r .provider 2>/dev/null)
-        local dom=$(echo "$current_conf" | jq -r .domain 2>/dev/null)
-        printf "  Status:   ${C_GREEN}● ACTIVE${C_RESET}\n"
-        printf "  Provider: ${C_WHITE}%s${C_RESET}\n" "$prov"
-        printf "  Domain:   ${C_WHITE}%s${C_RESET}\n\n" "$dom"
-        
-        if confirm "Reconfigure DDNS?"; then
-            : # Continue
-        else
-            if confirm "Disable DDNS?"; then
-                sqlite3 "$DB_PATH" "UPDATE feature_flags SET enabled=0 WHERE key='ddns';"
-                log_success "DDNS disabled."
+    local provider domain="" token="" webhook="" choice json
+    if [[ "$(db_query "SELECT COALESCE(enabled,0) FROM feature_flags WHERE key='ddns';" 2>/dev/null)" == "1" ]]; then
+        printf "  Status:   ${C_GREEN}● ON${C_RESET}\n"
+        printf "  Provider: ${C_WHITE}%s${C_RESET}\n" "$(ddns_get provider)"
+        printf "  Domain:   ${C_WHITE}%s${C_RESET}\n\n" "$(ddns_get domain)"
+        if ! confirm "Change the DDNS settings?"; then
+            if confirm "Turn DDNS off?"; then
+                if ddns_save 0 "{}"; then
+                    docker restart samnet-wg-api &>/dev/null
+                    log_success "DDNS is off."
+                    log_info "Existing clients that use the DDNS name keep it."
+                else
+                    log_error "The settings could not be saved."
+                fi
             fi
             wait_key
             return
         fi
+        printf "\n"
     else
-        printf "  Status:   ${C_DIM}● NOT CONFIGURED${C_RESET}\n\n"
+        printf "  Status:   ${C_DIM}● OFF${C_RESET}\n\n"
     fi
     
     printf "  ${C_BOLD}Select Provider:${C_RESET}\n"
-    printf "    ${C_CYAN}[1]${C_RESET} DuckDNS      ${C_DIM}(Free, Easy)${C_RESET}\n"
-    printf "    ${C_CYAN}[2]${C_RESET} Cloudflare   ${C_DIM}(Custom Domain)${C_RESET}\n"
-    printf "    ${C_CYAN}[3]${C_RESET} Custom HTTP  ${C_DIM}(Advanced)${C_RESET}\n"
-    
-    printf "\n"
-    local choice=$(prompt "Select [1-3]")
-    local provider=""
-    local domain=""
-    local token=""
-    local webhook=""
-    
+    printf "    ${C_CYAN}[1]${C_RESET} DuckDNS      ${C_DIM}(free: create a domain at duckdns.org and copy the token)${C_RESET}\n"
+    printf "    ${C_CYAN}[2]${C_RESET} Cloudflare   ${C_DIM}(API token with the permission Zone:DNS:Edit)${C_RESET}\n"
+    printf "    ${C_CYAN}[3]${C_RESET} Custom URL   ${C_DIM}(gets a POST with your IP as JSON)${C_RESET}\n\n"
+    choice=$(prompt "Select [1-3]")
     case "$choice" in
-        1)
-            provider="duckdns"
-            printf "\n  ${C_BOLD}DuckDNS Setup${C_RESET}\n"
-            printf "  1. Go to ${C_CYAN}duckdns.org${C_RESET}\n"
-            printf "  2. Create a domain (e.g., samnet.duckdns.org)\n"
-            printf "  3. Copy your token\n\n"
-            
-            domain=$(prompt "Domain (e.g. mysite.duckdns.org)")
+        1|2)
+            if [[ "$choice" == "1" ]]; then
+                provider="duckdns"
+                domain=$(prompt "Domain (e.g. mysite.duckdns.org)")
+                domain="${domain,,}"; [[ -n "$domain" ]] && domain="${domain%.duckdns.org}.duckdns.org"
+            else
+                provider="cloudflare"
+                domain=$(prompt "Domain (e.g. vpn.example.com)"); domain="${domain,,}"
+            fi
+            if valid_ipv4 "$domain" || ! valid_endpoint_host "$domain"; then log_error "That is not a valid domain name."; wait_key; return; fi
             token=$(prompt "Token")
-            [[ -z "$domain" || -z "$token" ]] && { log_error "Missing info"; wait_key; return; }
-            ;;
-        2)
-            provider="cloudflare"
-            echo -e "\n  ${C_BOLD}Cloudflare Setup${C_RESET}"
-            echo "  Requires an API Token with 'Zone:DNS:Edit' permissions."
-            
-            domain=$(prompt "Domain (e.g. vpn.example.com)")
-            token=$(prompt "API Token")
-            [[ -z "$domain" || -z "$token" ]] && { log_error "Missing info"; wait_key; return; }
+            if ! [[ "$token" =~ ^[A-Za-z0-9._~+/=-]+$ ]]; then log_error "The token is empty or has characters that a token cannot have."; wait_key; return; fi
             ;;
         3)
             provider="webhook"
-            webhook=$(prompt "Webhook URL")
-            [[ -z "$webhook" ]] && { log_error "Missing URL"; wait_key; return; }
+            webhook=$(prompt "URL (https://...)")
+            if ! [[ "$webhook" =~ ^https?://[^[:space:]\"\\]+$ ]]; then log_error "That is not a valid http(s) URL."; wait_key; return; fi
             ;;
-        *)
-            log_error "Invalid selection."
-            wait_key
-            return
-            ;;
+        *) log_error "Invalid selection."; wait_key; return ;;
     esac
     
-    log_info "Saving configuration..."
-    
-    # Construct JSON
-    local json_conf
-    if [[ "$provider" == "webhook" ]]; then
-        json_conf=$(jq -n --arg p "$provider" --arg w "$webhook" '{provider: $p, webhook_url: $w, interval_minutes: 5}')
+    # The checks above leave no character that needs escaping in JSON.
+    json="{\"provider\":\"$provider\",\"domain\":\"$domain\",\"token\":\"$token\",\"webhook_url\":\"$webhook\",\"interval_minutes\":5}"
+    if ddns_save 1 "$json"; then
+        log_success "DDNS settings saved."
+        ddns_apply
     else
-        json_conf=$(jq -n --arg p "$provider" --arg d "$domain" --arg t "$token" '{provider: $p, domain: $d, token: $t, interval_minutes: 5}')
+        log_error "The settings could not be saved. The database is busy or damaged."
     fi
-    
-    # Save to DB
-    sqlite3 "$DB_PATH" "INSERT OR REPLACE INTO feature_flags (key, enabled, config) VALUES ('ddns', 1, '$json_conf');"
-    
-    log_success "DDNS configured!"
-    log_info "Restarting API to apply changes..."
-    docker restart samnet-api >/dev/null 2>&1
-    
-    log_success "Done. Check logs in a few minutes to verify."
-    wait_key
-}
-
-# Help Overlay
-show_help_overlay() {
-    local screen="$1"
-    show_banner
-    section "Help: $screen"
-    
-    case "$screen" in
-        main)
-            draw_box "Main Menu" \
-                "Central navigation hub for SamNet-WG." \
-                "" \
-                "• Use number keys to navigate" \
-                "• Press / for command palette" \
-                "• Press ? for context help"
-            ;;
-        status)
-            draw_box "Status Dashboard" \
-                "Shows system health at a glance." \
-                "" \
-                "• WireGuard: VPN tunnel status" \
-                "• Peers: Active/stale client count" \
-                "• Resources: CPU, memory, disk"
-            ;;
-        peers)
-            draw_box "Peer Management" \
-                "Create and manage VPN clients." \
-                "" \
-                "• Create: Generate new peer config" \
-                "• Disable: Temporarily block peer" \
-                "• Archive: Remove inactive peers"
-            ;;
-        *)
-            printf "  ${C_DIM}No help available for this screen.${C_RESET}\n"
-            ;;
-    esac
     wait_key
 }
 
@@ -4510,106 +3800,98 @@ show_help_overlay() {
 # ══════════════════════════════════════════════════════════════════════════════
 
 # Status Dashboard Screen
+# Peers that need a look: over or near the limit, or about to expire. TEXT per line.
+peers_attention() {
+    db_query "SELECT CASE
+            WHEN COALESCE(disabled,0)=1 AND disabled_reason='limit' THEN 'R|' || name || '|used up its ' || data_limit_gb || ' GB'
+            WHEN data_limit_gb > 0 AND used >= data_limit_gb*858993459.2 THEN 'Y|' || name || '|used ' || CAST(used*100/(data_limit_gb*1073741824.0) AS INTEGER) || '% of ' || data_limit_gb || ' GB'
+            ELSE 'Y|' || name || '|expires ' || datetime(expires_at,'unixepoch','localtime') END
+        FROM (SELECT *, COALESCE(total_rx_bytes,0)+COALESCE(total_tx_bytes,0) AS used FROM peers)
+        WHERE (COALESCE(disabled,0)=1 AND disabled_reason='limit')
+           OR (COALESCE(disabled,0)=0 AND data_limit_gb > 0 AND used >= data_limit_gb*858993459.2)
+           OR (typeof(expires_at)='integer' AND expires_at < strftime('%s','now')+3*86400)
+        ORDER BY 1 LIMIT 6;" 2>/dev/null
+}
+
+# status_line COLOR LABEL TEXT
+status_line() { printf "    %s●%s ${T_WHITE}%-12s${T_RESET} %s\n" "$1" "$T_RESET" "$2" "$3"; }
+
+draw_status() {
+    local online total off rows color name text n
+    ui_draw_header_mini "Status Dashboard"
+    if wg_is_up; then status_line "$T_GREEN" "WireGuard" "up, UDP port $(wg show wg0 listen-port 2>/dev/null)"
+    else status_line "$T_RED" "WireGuard" "down"; fi
+    if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "samnet-wg-api"; then status_line "$T_GREEN" "API" "running"
+    elif api_is_deployed; then status_line "$T_RED" "API" "installed, but not running"
+    else status_line "$T_GRAY" "API" "not installed"; fi
+    if ui_container_running; then status_line "$T_GREEN" "Web UI" "$(get_ui_url)"
+    elif [[ "$(db_get_config web_ui_enabled)" == "true" ]]; then status_line "$T_RED" "Web UI" "enabled, but not running"
+    else status_line "$T_GRAY" "Web UI" "off"; fi
+    status_line "$T_GRAY" "Firewall" "$(get_firewall_mode) mode"
+
+    rows=$(scan_peers)
+    read -r online total off < <(awk -F'|' 'NF { n++; o += ($4 == "ONLINE"); d += ($4 == "DISABLED" || $4 == "OVER LIMIT") } END { print o+0, n+0, d+0 }' <<< "$rows")
+    status_line "$([[ $online -gt 0 ]] && echo "$T_GREEN" || echo "$T_GRAY")" "Peers" "$online online, $total in total, $off disabled"
+
+    printf "\n    ${T_CYAN}${T_BOLD}Network${T_RESET}\n"
+    ui_kv "Subnet" "$(get_subnet_cidr)"
+    ui_kv "Clients dial" "$(get_endpoint_host 2>/dev/null || echo unknown):$(get_listen_port)"
+    ui_kv "Public key" "$(wg show wg0 public-key 2>/dev/null || echo "-")"
+
+    printf "\n    ${T_CYAN}${T_BOLD}Online now${T_RESET}\n"
+    n=$((TERM_ROWS - 27)); [[ $n -ge 3 ]] || n=3
+    if [[ $online -eq 0 ]]; then printf "    ${T_MUTED}Nobody. A peer counts as online for 3 minutes after its last handshake.${T_RESET}\n"
+    else awk -F'|' -v n="$n" -v g="$T_GREEN" -v r="$T_RESET" '$4 == "ONLINE" { if (++i <= n) { sub(/\/.*/, "", $2); printf "    %s●%s %-32s %s\n", g, r, $1, $2 } } END { if (i > n) printf "    ... and %d more\n", i - n }' <<< "$rows"; fi
+
+    text=$(peers_attention)
+    if [[ -n "$text" ]]; then
+        printf "\n    ${T_YELLOW}${T_BOLD}Needs attention${T_RESET}\n"
+        while IFS='|' read -r color name text; do
+            printf "    %s●%s %-32s %s\n" "$([[ "$color" == R ]] && echo "$T_RED" || echo "$T_YELLOW")" "$T_RESET" "$name" "$text"
+        done <<< "$text"
+    fi
+    ui_draw_footer "Refreshes every 5s   [R] Refresh  [B] Back"
+}
+
+# Status Dashboard Screen
 screen_status() {
     while true; do
-        ui_draw_header_mini "Status Dashboard"
-        
-        # WireGuard Status
-        local wg_status=$(get_wg_status)
-        if [[ "$wg_status" == "ONLINE" ]]; then
-            printf "    ${T_GREEN}● WireGuard${T_RESET}  ${T_DIM}Interface wg0 active${T_RESET}\n"
-        else
-            printf "    ${T_RED}● WireGuard${T_RESET}  ${T_DIM}Interface wg0 down${T_RESET}\n"
-        fi
-        
-        # Docker/API Status
-        if docker ps --format '{{.Names}}' 2>/dev/null | grep -qE "samnet(-wg)?-api"; then
-            printf "    ${T_GREEN}● API Server${T_RESET}  ${T_DIM}Container running${T_RESET}\n"
-        else
-            printf "    ${T_RED}● API Server${T_RESET}  ${T_DIM}Container not running${T_RESET}\n"
-        fi
-        
-        # Peer count
-        local peer_count=0
-        # Prefer DB count (includes Web UI peers) over live WG count
-        if [[ -f "$DB_PATH" ]]; then
-            peer_count=$(db_query "SELECT COUNT(*) FROM peers;" 2>/dev/null)
-            [[ -z "$peer_count" ]] && peer_count=0
-        fi
-        # Fallback to live WG if DB returns 0 (for standalone mode)
-        if [[ "$peer_count" -eq 0 ]] && wg show wg0 &>/dev/null; then
-            peer_count=$(wg show wg0 | grep -c "peer:")
-        fi
-        
-        printf "    ${T_CYAN}● Peers${T_RESET}       ${T_WHITE}$peer_count connected${T_RESET}\n"
-        
-        printf "\n"
-        
-        # Show WireGuard details
-        printf "    ${T_CYAN}${T_BOLD}WireGuard Details:${T_RESET}\n"
-        printf "    ${T_DIM}────────────────────────────────────────────${T_RESET}\n"
-        wg show wg0 2>/dev/null | head -10 | while read line; do
-            printf "    ${T_DIM}%s${T_RESET}\n" "$line"
-        done
-        
-        ui_draw_footer "[R] Refresh  [B] Back"
-        
-        local key=$(read_key)
-        case "$key" in
-            r|R) ;; # Refresh - loop continues
-            b|B|$'\x1b') return ;;
+        ui_menu draw_status 5
+        case "$KEY" in
+            b|B|q|Q|$'\x1b') return ;;
         esac
     done
 }
 
 # Manage Peers Screen
+draw_peers() {
+    local online total off
+    read -r online total off < <(scan_peers | awk -F'|' '{ n++; o += ($4 == "ONLINE"); d += ($4 == "DISABLED" || $4 == "OVER LIMIT") } END { print o+0, n+0, d+0 }')
+    ui_draw_header_mini "Peer Management"
+    printf "    ${T_WHITE}Peers:${T_RESET} ${T_GREEN}%s${T_RESET}  ${T_MUTED}(%s online, %s disabled)${T_RESET}   ${T_WHITE}Subnet:${T_RESET} ${T_CYAN}%s${T_RESET}\n\n" "$total" "$online" "$off" "$(get_subnet_cidr)"
+    menu_option "1" "Add Permanent Peer" "One device, no end date"
+    menu_option "2" "Add Temporary Peer" "Deleted by itself after some days"
+    menu_option "3" "Add Bulk Peers" "Several at once"
+    menu_option "4" "List Peers" "Choose a peer to see and change everything"
+    menu_option "5" "View Usage" "Data used per peer"
+    menu_option "6" "Set Data Limit" "In total or per month"
+    menu_option "7" "Remove Peer" "One, or all that match a pattern"
+    menu_option "8" "Bulk Remove" "Mark several in a list"
+    menu_option "9" "Show QR Code" "Scan it with the WireGuard app"
+    menu_option "R" "Rename Peer" "Its keys stay the same"
+    menu_option "D" "Enable/Disable" "Block a device without deleting it"
+    menu_option "K" "Rotate Keys" "New keys for a lost or stolen device"
+    menu_option "M" "Maintenance" "Backup and restore"
+    printf "\n"
+    menu_option "B" "Back" ""
+    ui_menu_footer
+}
+
 screen_peers() {
+    reconcile_db_with_files &>/dev/null
     while true; do
-        # ──────── SYNC BEFORE DRAW ────────
-        # If Web UI is enabled, sync with its state periodically
-        if [[ "$(db_get_config web_ui_enabled)" == "true" ]]; then
-            reconcile_db_with_files &>/dev/null
-        fi
-        
-        ui_draw_header_mini "Manage Peers"
-        
-        # Show subnet and peer count
-        local raw_subnet=$(db_get_config "subnet_cidr")
-        if [[ -z "$raw_subnet" ]] && [[ -f "/etc/wireguard/wg0.conf" ]]; then
-             raw_subnet=$(grep "Address" /etc/wireguard/wg0.conf 2>/dev/null | cut -d= -f2 | tr -d ' ' | cut -d, -f1 | head -1)
-        fi
-        local subnet_display=$(normalize_cidr "$raw_subnet")
-        
-        # Consistent counting using unified source
-        local peer_count=$(scan_peers | grep -c .)
-        
-        printf "    ${T_CYAN}${T_BOLD}Network Status${T_RESET}\n"
-        printf "    ${T_DIM}────────────────────────────────────────────${T_RESET}\n"
-        printf "    ${T_WHITE}Subnet:${T_RESET} ${T_CYAN}%s${T_RESET}    ${T_WHITE}Peers:${T_RESET} ${T_GREEN}%s${T_RESET}\n\n" "$subnet_display" "$peer_count"
-        
-        printf "    ${T_CYAN}${T_BOLD}Peer Management${T_RESET}\n\n"
-        
-        menu_option "1" "Add Permanent Peer" "Create VPN client (no expiry)"
-        menu_option "2" "Add Temporary Peer" "Create time-limited access"
-        menu_option "3" "Add Bulk Peers" "Create multiple peers at once"
-        menu_option "4" "List Peers" "View all clients"
-        menu_option "5" "View Usage" "Bandwidth stats per peer"
-        menu_option "6" "Set Data Limit" "Configure bandwidth caps"
-        menu_option "7" "Remove Peer" "Delete a single client"
-        menu_option "8" "Bulk Remove" "Delete multiple peers"
-        menu_option "9" "Show QR Code" "Display config QR"
-        menu_option "r" "Rename Peer" "Change peer name"
-        menu_option "d" "Enable/Disable" "Toggle peer access"
-        menu_option "k" "Rotate Key / Repair" "Regenerate keys (Fix missing QR)"
-        menu_option "m" "Maintenance" "Backup, Restore & Migration"
-        printf "\n"
-        menu_option "B" "Back" ""
-        
-        ui_draw_footer "[1-9,R,D] Select  [B] Back"
-        printf "\n${C_CYAN}❯${C_RESET} "
-        
-        local key=$(read_key)
-        case "$key" in
+        ui_menu draw_peers
+        case "$KEY" in
             1) add_peer_wizard ;;
             2) add_temp_peer_wizard ;;
             3) add_bulk_peers_wizard ;;
@@ -4624,1847 +3906,845 @@ screen_peers() {
             k|K) rotate_peer_keys_wizard ;;
             m|M) screen_maintenance ;;
             "") ;; # Timeout - loop continues and refreshes
-            b|B|$'\x1b') return ;;
+            b|B|q|Q|$'\x1b') return ;;
         esac
     done
 }
 
-# Rotate Peer Keys Wizard
-rotate_peer_keys_wizard() {
-    ui_draw_header_mini "Rotate Peer Keys"
-    
-    printf "    ${T_CYAN}This will regenerate the private/public keys for a peer.${T_RESET}\n"
-    printf "    ${T_YELLOW}Use this ONLY if you lost the client config/QR code.${T_RESET}\n"
-    printf "    ${T_DIM}Note: The old connection will stop working immediately.${T_RESET}\n"
-    printf "    ${T_DIM}You MUST scan the NEW QR code on your device after this.${T_RESET}\n\n"
-
-    # Unified peer scan
-    local names=()
-    while IFS='|' read -r n ip src s; do
-        [[ -n "$n" ]] && names+=("$n")
-    done < <(scan_peers)
-    
-    if [[ ${#names[@]} -eq 0 ]]; then
-        log_warn "No peers found."
-        wait_key
-        return
+# pick_peer TITLE NAME [TEXT...]: let the user choose a peer, unless NAME is given.
+# Sets PICKED_NAME and PICKED_STATUS. Returns 1 when nothing was chosen.
+pick_peer() {
+    local title="$1" name="$2" i; shift 2
+    PICKED_NAME="" PICKED_STATUS=""
+    load_peer_rows
+    if [[ -z "$name" ]]; then
+        PAGER_PAGE=0
+        PAGER_INTRO=("$@"); [[ $# -eq 0 ]] || PAGER_INTRO+=("")
+        peer_pager one "$title" "$(printf '%-16s %s' IP STATUS)" || return 1
+        name="${PICKED[0]}"
     fi
-    
-    printf "    ${T_GREEN}Select peer to repair:${T_RESET}\n"
-    local i=1
-    for n in "${names[@]}"; do
-        printf "    ${T_GREEN}[%d]${T_RESET} %s\n" "$i" "$n"
-        ((i++))
+    for i in "${!ROW_NAME[@]}"; do
+        [[ "${ROW_NAME[i]}" == "$name" ]] || continue
+        PICKED_NAME="$name" PICKED_STATUS="${ROW_STATUS[i]}"
+        ui_draw_header_mini "$title: $name"
+        [[ $# -eq 0 ]] || printf "    %s\n" "$@" ""
+        return 0
     done
-    
-    local choice=$(ui_prompt "Select #")
-    [[ -z "$choice" ]] && return
-    
-    local idx=$((choice-1))
-    local target_name="${names[$idx]}"
-    
-    if [[ -z "$target_name" ]]; then log_error "Invalid selection"; return; fi
-    
-    if confirm "Regenerate keys for '$target_name'? (Will break existing connection)"; then
-        log_info "Rotating keys..."
-        
-        # 1. Generate new keys
-        local priv=$(wg genkey)
-        local pub=$(echo "$priv" | wg pubkey)
-        local enc_priv=$(encrypt_peer_key "$priv")
-        
-        # 2. Update DB
-        if [[ -f "$DB_PATH" ]]; then
-            db_exec "UPDATE peers SET public_key='$pub', encrypted_private_key='$enc_priv' WHERE name='$target_name';"
-        fi
-        
-        # Remove old entry from wg0.conf
-        sed -i "/# $target_name/,/AllowedIPs/d" /etc/wireguard/wg0.conf
-        
-        # Get IP for this peer
-        local match_ip=""
-        if [[ -f "$DB_PATH" ]]; then
-            match_ip=$(db_query "SELECT allowed_ips FROM peers WHERE name='$target_name';")
-        fi
-        
-        # If IP missing from DB (rare), try to find it from old config backup or client file
-        if [[ -z "$match_ip" ]]; then
-             # Try client file
-             local cfile="$INSTALL_DIR/clients/${target_name}.conf"
-             if [[ -f "$cfile" ]]; then
-                 match_ip=$(grep "Address" "$cfile" | cut -d= -f2 | tr -d ' ')
-             fi
-        fi
-        
-        if [[ -z "$match_ip" ]]; then
-            log_error "Could not determine IP for peer. Cannot rotate."
-            wait_key
-            return
-        fi
+    log_error "Peer '$name' does not exist."; wait_key
+    return 1
+}
 
-        local ip_short=$(echo "$match_ip" | cut -d/ -f1)
-        
-        # Add new entry to wg0.conf
-        echo "" >> /etc/wireguard/wg0.conf
-        echo "[Peer]" >> /etc/wireguard/wg0.conf
-        echo "# $target_name" >> /etc/wireguard/wg0.conf
-        echo "PublicKey = $pub" >> /etc/wireguard/wg0.conf
-        echo "AllowedIPs = $match_ip" >> /etc/wireguard/wg0.conf
-        
-        # Live reload
-        if command -v wg &>/dev/null; then
-            wg set wg0 peer "$pub" allowed-ips "${ip_short}/32"
-        fi
-        
-        # 4. Regenerate Client Config
-        local client_conf="$INSTALL_DIR/clients/${target_name}.conf"
-        local server_pubkey=$(cat /etc/wireguard/publickey 2>/dev/null)
-        local server_port=$(grep "ListenPort" /etc/wireguard/wg0.conf | cut -d= -f2 | tr -d ' ')
-        
-        # Get endpoint
-        local custom_host=$(db_get_config "endpoint_hostname")
-        local server_endpoint=""
-        if [[ -n "$custom_host" ]]; then
-            server_endpoint="$custom_host"
+# Config and QR code of one peer, from the client file. Scrolls when too long.
+show_client_config() {
+    local file="$CLIENT_DIR/$1.conf" pager=(cat)
+    [[ -f "$file" ]] || { log_error "There is no client file for '$1'."; return 1; }
+    [[ -t 1 ]] && command -v less &>/dev/null && pager=(less -R -K -P "Scroll with the arrow keys, press Q to continue")
+    { printf 'File: %s\n\n' "$file"; cat "$file"; echo; qrencode -t UTF8 -r "$file"; } | "${pager[@]}"
+}
+
+# Rotate Peer Keys Wizard. This and the next two take a peer NAME, or ask for one.
+rotate_peer_keys_wizard() {
+    pick_peer "Rotate Keys" "${1:-}" "New keys for a lost or stolen device. Address, limits and expiry stay the same." \
+        "The device is disconnected at once and needs the new QR code or config." || return
+    
+    if confirm "Make new keys for '$PICKED_NAME'?"; then
+        if peer_rotate_core "$PICKED_NAME"; then
+            log_success "'$PICKED_NAME' has new keys. The old config no longer works."
+            [[ "$PICKED_STATUS" == "DISABLED" || "$PICKED_STATUS" == "OVER LIMIT" ]] && log_info "The peer is still disabled."
+            wait_key "Press any key to show the new config and QR code..."
+            show_client_config "$PICKED_NAME"
         else
-            server_endpoint=$(curl -4 -sf ifconfig.me 2>/dev/null || echo "YOUR_SERVER_IP")
+            log_error "Key rotation failed: ${PEER_ERR:-wg0.conf could not be written}. The Repair Wizard brings everything back in step."
         fi
-
-        local mtu=$(db_get_config "mtu")
-        [[ -z "$mtu" ]] && mtu="1380"
-        local dns=$(db_get_config "dns_server")
-        [[ -z "$dns" ]] && dns="1.1.1.1, 8.8.8.8"
-
-        mkdir -p "$(dirname "$client_conf")"
-        cat <<EOF > "$client_conf"
-[Interface]
-PrivateKey = $priv
-Address = $match_ip
-DNS = $dns
-MTU = $mtu
-
-[Peer]
-PublicKey = $server_pubkey
-Endpoint = ${server_endpoint}:${server_port}
-AllowedIPs = 0.0.0.0/0
-PersistentKeepalive = 25
-EOF
-        chmod 600 "$client_conf"
-        
-        log_success "Keys rotated! New QR code generated."
-        
-        printf "\n    ${T_CYAN}${T_BOLD}Scan New QR Code:${T_RESET}\n"
-        qrencode -t UTF8 -r "$client_conf" | less -R -K -P "Scan QR (Press Q to continue)"
     fi
     wait_key
 }
 
 # Rename Peer Wizard
-# Rename Peer Wizard
 rename_peer_wizard() {
-    ui_draw_header_mini "Rename Peer"
+    pick_peer "Rename Peer" "${1:-}" || return
     
-    # Select Peer Code (Unified scan_peers)
-    local names=()
-    local ids=()
-    while IFS='|' read -r n ip src s; do
-        [[ -n "$n" ]] && names+=("$n")
-        # In file mode, ID might be empty
-        ids+=("")
-        if [[ "$src" == "DB" && -f "$DB_PATH" ]]; then
-             local fetched_id=$(db_query "SELECT id FROM peers WHERE name='$n';")
-             ids[-1]="$fetched_id"
-        fi
-    done < <(scan_peers)
-    
-    if [[ ${#names[@]} -eq 0 ]]; then
-        log_warn "No peers found."
-        wait_key
-        return
-    fi
-    
-    printf "    ${T_CYAN}Select peer to rename:${T_RESET}\n\n"
-    local i=1
-    for n in "${names[@]}"; do
-        printf "    ${T_GREEN}[%d]${T_RESET} %s\n" "$i" "$n"
-        ((i++))
-    done
-    
-    local choice=$(ui_prompt "Select #")
-    [[ -z "$choice" ]] && return
-    
-    local idx=$((choice-1))
-    local target_name="${names[$idx]}"
-    local target_id="${ids[$idx]}"
-    
-    if [[ -z "$target_name" ]]; then log_error "Invalid selection"; return; fi
-    
-    local new_name=$(ui_prompt "New name for '$target_name'")
+    local new_name; new_name=$(ui_prompt "New name for '$PICKED_NAME'")
     [[ -z "$new_name" ]] && return
-    [[ ! "$new_name" =~ ^[a-zA-Z0-9_-]+$ ]] && { log_error "Invalid name (alphanumeric only)"; return; }
-    
-    if ui_confirm "Rename '$target_name' to '$new_name'?"; then
-         if [[ "$(db_get_config web_ui_enabled)" == "true" && -n "$target_id" ]]; then
-              # Use new api_call helper (docker exec)
-              local api_resp
-              api_resp=$(api_call "PUT" "/internal/peers/$target_id" "{\"name\": \"$new_name\"}")
-              
-              # Simple success check (empty or JSON response usually means OK, error prints text)
-              # But let's check exit code of docker exec indirectly via the result
-              if [[ $? -eq 0 && -n "$api_resp" ]]; then 
-                  log_success "Renamed via API."
-                  sleep 1
-                  return
-              else
-                  log_warn "API rename failed. Falling back to local/DB mode..."
-              fi
-         fi
-         
-         # Local Mode (Mode A or Fallback)
-         local client_dir="$INSTALL_DIR/clients"
-         mv "$client_dir/${target_name}.conf" "$client_dir/${new_name}.conf" 2>/dev/null
-         mv "$client_dir/${target_name}.conf.limit" "$client_dir/${new_name}.conf.limit" 2>/dev/null
-         mv "$client_dir/${target_name}.conf.expiry" "$client_dir/${new_name}.conf.expiry" 2>/dev/null
-         mv "$client_dir/${target_name}.conf.disabled" "$client_dir/${new_name}.conf.disabled" 2>/dev/null
-         
-         # Update DB if exists
-         if [[ -f "$DB_PATH" ]]; then
-            db_exec "UPDATE peers SET name='$new_name' WHERE name='$target_name';"
-         fi
-         
-         # Update wg0 comment
-         sed -i "s/# $target_name/# $new_name/" /etc/wireguard/wg0.conf 2>/dev/null
-         
-         log_success "Renamed to '$new_name'."
+    if ui_confirm "Rename '$PICKED_NAME' to '$new_name'?"; then
+        if peer_rename_core "$PICKED_NAME" "$new_name"; then
+            log_success "Renamed to '$new_name'."; PICKED_NAME="$new_name"
+        else
+            log_error "Not renamed: $PEER_ERR"
+        fi
     fi
     wait_key
+}
+
+peer_over_limit() {
+    [[ "$(db_query "SELECT 1 FROM peers WHERE name='$(sanitize_input "$1")' AND data_limit_gb > 0 AND COALESCE(total_rx_bytes,0)+COALESCE(total_tx_bytes,0) >= data_limit_gb*1073741824;")" == "1" ]]
 }
 
 # Toggle Enable/Disable Wizard
 toggle_peer_status_wizard() {
-    ui_draw_header_mini "Enable/Disable Peer"
+    pick_peer "Enable/Disable Peer" "${1:-}" || return
     
-     local names=()
-     local ids=()
-     local statuses=()
-     
-     # Use scan_peers for unified list
-     while IFS='|' read -r n ip src s; do
-        [[ -z "$n" ]] && continue
-        
-        local is_disabled=0
-        [[ "$s" == "DISABLED" || "$s" == "OFFLINE" || "$s" == "OVER LIMIT" ]] && is_disabled=1
-        
-        names+=("$n")
-        ids+=("")
-        statuses+=("$is_disabled")
-        
-        # Try to fetch ID if DB is there (for API fallback)
-        if [[ "$src" == "DB" && -f "$DB_PATH" ]]; then
-             local fetched_id=$(db_query "SELECT id FROM peers WHERE name='$n';")
-             ids[-1]="$fetched_id"
+    if [[ "$PICKED_STATUS" != "DISABLED" && "$PICKED_STATUS" != "OVER LIMIT" ]]; then
+        if ui_confirm "Disable '$PICKED_NAME'?"; then
+            if peer_set_enabled "$PICKED_NAME" 0; then log_success "Disabled peer '$PICKED_NAME'."
+            else log_error "Disabling failed: ${PEER_ERR:-wg0.conf could not be written}. The Repair Wizard brings everything back in step."; fi
         fi
-     done < <(scan_peers)
-      
-    if [[ ${#names[@]} -eq 0 ]]; then log_warn "No peers found."; wait_key; return; fi
+        wait_key
+        return
+    fi
     
-    printf "    ${T_CYAN}Select peer to toggle:${T_RESET}\n\n"
-    local i=1
-    for idx in "${!names[@]}"; do
-        local n="${names[$idx]}"
-        local s="${statuses[$idx]}"
-        local status_str="${T_GREEN}Enabled${T_RESET}"
-        [[ "$s" == "1" ]] && status_str="${T_RED}Disabled${T_RESET}"
-        printf "    ${T_GREEN}[%d]${T_RESET} %-20s %s\n" "$i" "$n" "$status_str"
-        ((i++))
-    done
-    
-    local choice=$(ui_prompt "Select #")
-    [[ -z "$choice" ]] && return
-    
-    local idx=$((choice-1))
-    local target_name="${names[$idx]}"
-    local target_id="${ids[$idx]}"
-    local current_disabled="${statuses[$idx]}"
-    
-    if [[ -z "$target_name" ]]; then log_error "Invalid selection"; return; fi
-    
-    local action="Disable"
-    local new_state="true"
-    [[ "$current_disabled" == "1" ]] && { action="Enable"; new_state="false"; }
-    
-    if ui_confirm "$action '$target_name'?"; then
-        # API Delegation
-         if [[ "$(db_get_config web_ui_enabled)" == "true" && -n "$target_id" ]]; then
-             local api_url=$(get_api_url)
-             curl -s -X PUT "${api_url}/internal/peers/$target_id" \
-                -H "Content-Type: application/json" \
-                -d "{\"disabled\": $new_state}" >/dev/null
-             if [[ $? -eq 0 ]]; then
-                 # Maintain local marker parity immediately
-                 # We rely on the fall-through to the local block to touch/rm the file
-                 # to avoid duplicate operations and ensure directory existence checks happen once.
-                 
-                 log_success "Synced status with API."
-                 # FALL THROUGH to ensure local interface is physically updated
-                 # return  <-- REMOVED to fix persistence issue
-             fi
-         fi
-         
-         # Local Mode (Mode A or Fallback)
-         local client_conf="$INSTALL_DIR/clients/${target_name}.conf"
-         local pub=""
-         local ip=""
-         
-         # Try DB first
-         if [[ -f "$DB_PATH" ]]; then
-            pub=$(db_query "SELECT public_key FROM peers WHERE name='$target_name';")
-            ip=$(db_query "SELECT allowed_ips FROM peers WHERE name='$target_name';")
-         fi
-         
-         # Fallback to file extraction if empty (Mode A)
-         if [[ -z "$pub" && -f "$client_conf" ]]; then
-             local priv=$(grep "PrivateKey" "$client_conf" 2>/dev/null | cut -d= -f2 | tr -d ' ')
-             [[ -n "$priv" ]] && pub=$(echo "$priv" | wg pubkey 2>/dev/null)
-             ip=$(grep "Address" "$client_conf" 2>/dev/null | cut -d= -f2 | tr -d ' ')
-         fi
-         
-         if [[ -z "$pub" ]]; then
-            log_error "Could not find Public Key for '$target_name'."
+    if peer_over_limit "$PICKED_NAME"; then
+        # Without a reset the limit check would disable the peer again within minutes.
+        log_warn "'$PICKED_NAME' has used up its data limit."
+        log_info "To keep the usage count, raise the limit instead (Set Data Limit)."
+        ui_confirm "Set the used data back to zero and enable the peer?" || { wait_key; return; }
+        if ! peer_usage_reset "$PICKED_NAME"; then
+            log_error "Not enabled: $PEER_ERR"
             wait_key
             return
-         fi
-         
-         if [[ "$new_state" == "true" ]]; then
-              # DISABLE: First accumulate current data into total counters
-              if [[ -f "$DB_PATH" ]]; then
-                  db_exec "UPDATE peers SET total_rx_bytes = total_rx_bytes + COALESCE(rx_bytes, 0), total_tx_bytes = total_tx_bytes + COALESCE(tx_bytes, 0), rx_bytes = 0, tx_bytes = 0 WHERE name='$target_name';"
-              fi
-              # Remove from WireGuard interface
-              if command -v wg &>/dev/null; then
-                  wg set wg0 peer "$pub" remove 2>/dev/null
-              fi
-              # DB Update - set disabled flag
-              [[ -f "$DB_PATH" ]] && db_exec "UPDATE peers SET disabled=1 WHERE name='$target_name';"
-              # File Marker
-              mkdir -p "$(dirname "$client_conf")"
-              touch "${client_conf}.disabled" 2>/dev/null
-              
-              # Persist to wg0.conf
-              if [[ -f "$DB_PATH" ]]; then
-                  write_wg_conf
-              fi
-              
-              log_success "Disabled peer '$target_name'."
-         else
-             # ENABLE
-             if command -v wg &>/dev/null; then
-                 # If IP is missing from extraction, we are in trouble, but usually it works
-                 if [[ -n "$ip" ]]; then
-                     # CRITICAL: Force /32 for server-side routing
-                     local safe_ip=$(echo "$ip" | cut -d/ -f1)
-                     local wg_out
-                     if output=$(wg set wg0 peer "$pub" allowed-ips "${safe_ip}/32" 2>&1); then
-                         : # Success
-                     else
-                         log_error "WireGuard update failed: $output"
-                         wait_key
-                     fi
-                 else
-                     log_warn "Could not find AllowedIPs. WG interface not updated."
-                 fi
-             fi
-             # DB Update
-             [[ -f "$DB_PATH" ]] && db_exec "UPDATE peers SET disabled=0 WHERE name='$target_name';"
-             # File Marker
-             rm -f "${client_conf}.disabled"
-             
-             # Persist to wg0.conf
-             if [[ -f "$DB_PATH" ]]; then
-                 write_wg_conf
-             fi
-             
-             log_success "Enabled peer '$target_name'."
-         fi
+        fi
+    elif ! ui_confirm "Enable '$PICKED_NAME'?"; then
+        wait_key
+        return
     fi
+    if peer_set_enabled "$PICKED_NAME" 1; then log_success "Enabled peer '$PICKED_NAME'."
+    else log_error "Enabling failed: ${PEER_ERR:-wg0.conf could not be written}. The Repair Wizard brings everything back in step."; fi
     wait_key
+}
+
+# Ask for the public address when it is not known. Clients need it to connect.
+ask_endpoint_host() {
+    local host
+    get_endpoint_host >/dev/null && return 0
+    log_warn "The public address of this server is not known."
+    host=$(ui_prompt "Public IPv4 address or domain")
+    if valid_ipv4 "$host"; then db_set_config "wan_ip" "$host"
+    elif valid_endpoint_host "$host"; then db_set_config "endpoint_hostname" "$host"
+    else log_error "That is not a valid IPv4 address or domain."; return 1; fi
 }
 
 # Add Peer Wizard
 add_peer_wizard() {
     ui_draw_header_mini "Add New Peer"
     
-    if ! wg show wg0 >/dev/null 2>&1; then
-        log_error "WireGuard interface (wg0) is down."
-        log_info "Please start WireGuard first."
+    local name ip
+    name=$(ui_prompt "Peer name (e.g., phone, laptop)")
+    [[ -z "$name" ]] && return
+    if ! valid_peer_name "$name"; then
+        log_error "Invalid name. Use letters, numbers, - and _ (max 32)."
         wait_key
         return
     fi
-    
-    local peer_name=$(ui_prompt "Peer name (e.g., phone, laptop)")
-    [[ -z "$peer_name" ]] && return
-    
-    # Security: Prevent Injection
-    if [[ ! "$peer_name" =~ ^[a-zA-Z0-9_-]+$ ]]; then
-        log_error "Invalid name. Alphanumeric, hyphen, underscore only."
+    if peer_exists "$name"; then
+        log_error "Peer '$name' already exists."
+        log_info "For a new QR code use Rotate Keys, or remove the old peer first."
         wait_key
         return
     fi
+    ask_endpoint_host || { wait_key; return; }
     
-    # Check for name collision (DB or Filesystem)
-    if [[ -f "$DB_PATH" ]]; then
-        local exists=$(db_query "SELECT COUNT(*) FROM peers WHERE name='$peer_name';")
-        if [[ "$exists" -gt 0 ]] || [[ -f "$INSTALL_DIR/clients/${peer_name}.conf" ]]; then
-            log_warn "Peer '$peer_name' already exists."
-            if ! confirm "Overwrite/Re-add peer?"; then
-                return
-            fi
-            # If overwriting, remove existing first to ensure clean state
-            remove_peer_core "$peer_name" "true"
-        fi
-    fi
-    
-    log_info "Creating peer '$peer_name'..."
-    
-    # Generate keys
-    local priv=$(wg genkey)
-    local pub=$(echo "$priv" | wg pubkey)
-    
-    # Authoritative IP Allocation (Checks shared Database & Files)
-    local subnet_display=$(db_get_config "subnet_cidr" | cut -d/ -f1-3)
-    [[ -z "$subnet_display" ]] && subnet_display="10.100.0"
-    local req_ip=$(ui_prompt "Enter IP suffix (e.g., .5) or full IP for $subnet_display.x (Enter for auto)")
-    local next_ip=$(db_allocate_ip "$req_ip")
-    
-    while [[ -z "$next_ip" ]]; do
-        log_error "IP allocation failed. Please choose another or press Enter for auto."
-        req_ip=$(ui_prompt "Enter host IP/octet (or press Enter for auto)")
-        next_ip=$(db_allocate_ip "$req_ip")
-        [[ -z "$req_ip" && -z "$next_ip" ]] && break # Safety breakout if even auto fails (subnet full)
+    while true; do
+        ip=$(ui_prompt "Address in $(get_subnet_cidr), e.g. .5 (Enter for automatic)")
+        peer_add_core "$name" "$ip" && break
+        log_error "$PEER_ERR"
+        # Only a wrong address is worth another try.
+        [[ -n "$ip" ]] || { wait_key; return; }
     done
+    
+    log_success "Peer '$name' created with address $PEER_IP"
+    wg_is_up || log_warn "WireGuard is not running. The peer can connect as soon as it is started."
+    wait_key "Press any key to show the config and QR code..."
+    show_client_config "$name"
+    wait_key
+}
 
-    if [[ -z "$next_ip" ]]; then
-        log_error "Subnet reached maximum capacity. Cannot allocate IP."
+# ─── Shared parts of the peer screens ─────────────────────────────────────────
+
+# Rows for peer_pager, filled by the caller: name and the text shown next to it.
+ROW_NAME=() ROW_TEXT=() ROW_STATUS=()
+PICKED=()      # names chosen in the last peer_pager
+PAGER_PAGE=0   # page shown last; set to 0 before opening a new list
+PAGER_INTRO=() # lines to show above the next list
+
+# awk function: bytes to a short readable size.
+readonly AWK_SIZE='function size(b,  i, u) { split("B KB MB GB TB PB", u, " "); for (i = 1; b >= 1024 && i < 6; i++) b /= 1024; return sprintf(i == 1 ? "%d%s" : "%.1f%s", b, u[i]) }'
+
+fmt_bytes() { awk -v b="${1:-0}" "$AWK_SIZE"' BEGIN { print size(b) }'; }
+
+# Usage per peer: NAME|BYTES|USED|LIMIT|LEFT|STATUS
+usage_table() {
+    db_query "SELECT name, COALESCE(total_rx_bytes,0)+COALESCE(total_tx_bytes,0), COALESCE(data_limit_gb,0), COALESCE(disabled,0), COALESCE(disabled_reason,''), COALESCE(limit_period,'') FROM peers ORDER BY name;" |
+    awk -F'|' "$AWK_SIZE"' {
+        max = $3 * 1073741824; lim = "none"; left = "-"; st = "OK"
+        if (max > 0) {
+            lim = $3 "GB" ($6 == "monthly" ? "/mo" : ""); left = size(max > $2 ? max - $2 : 0)
+            st = $2 >= max ? "OVER LIMIT" : int($2 * 100 / max) "%"
+        }
+        if ($4 == 1) st = $5 == "limit" ? "OVER LIMIT" : "DISABLED"
+        print $1 "|" $2 "|" size($2) "|" lim "|" left "|" st
+    }'
+}
+
+load_peer_rows() {
+    local n ip src st text color
+    ROW_NAME=() ROW_TEXT=() ROW_STATUS=()
+    while IFS='|' read -r n ip src st; do
+        [[ -n "$n" ]] || continue
+        case "$st" in ONLINE) color="$T_GREEN" ;; "OVER LIMIT") color="$T_RED" ;; DISABLED) color="$T_YELLOW" ;; *) color="$T_MUTED" ;; esac
+        printf -v text '%-16s %s%s%s' "${ip%%/*}" "$color" "$st" "$T_RESET"
+        ROW_NAME+=("$n"); ROW_TEXT+=("$text"); ROW_STATUS+=("$st")
+    done < <(scan_peers)
+}
+
+# parse_selection INPUT MAX: prints zero-based indexes, one per line.
+# Accepts "3", "1 4 7", "1,4", "2-9" and "all". Any wrong part fails the whole input.
+parse_selection() {
+    local input="${1//,/ }" max="$2" part a b
+    local -a parts; local -A seen=()
+    read -ra parts <<< "$input"
+    [[ ${#parts[@]} -gt 0 ]] || return 1
+    [[ "${input,,}" =~ ^\ *all\ *$ ]] && parts=("1-$max")
+    for part in "${parts[@]}"; do
+        [[ "$part" =~ ^([0-9]{1,6})(-([0-9]{1,6}))?$ ]] || return 1
+        a=$((10#${BASH_REMATCH[1]})); b=$((10#${BASH_REMATCH[3]:-$a}))
+        (( a >= 1 && a <= b && b <= max )) || return 1
+        for (( ; a <= b; a++ )); do seen[$((a-1))]=1; done
+    done
+    printf '%s\n' "${!seen[@]}" | sort -n
+}
+
+# peer_pager one|many TITLE COLUMNS: choose from ROW_NAME/ROW_TEXT, with the arrow
+# keys and Enter or by number. With "many" the space bar marks several.
+# Sets PICKED and returns 0, or returns 1 for "back" and at the end of input.
+peer_pager() {
+    local mode="$1" title="$2" columns="$3" total=${#ROW_NAME[@]} intro=("${PAGER_INTRO[@]}")
+    local size pages i row input="" filter="" message="" chosen="" hint="Number" width=12 cur=-1 out line rc
+    local -a view=(); local -A marked=()
+    PICKED=() PAGER_INTRO=()
+    if [[ $total -eq 0 ]]; then
+        ui_draw_header_mini "$title"
+        log_info "No peers found."
         wait_key
         return 1
     fi
-     local mask=$(db_get_config "subnet_cidr" | cut -d/ -f2 || echo "24")
+    [[ "$mode" == "many" ]] && hint="Numbers (1 4 7, 2-9 or all)"
+    for i in "${!ROW_NAME[@]}"; do view+=("$i"); (( ${#ROW_NAME[i]} > width )) && width=${#ROW_NAME[i]}; done
+    while true; do
+        get_term_size
+        size=$((TERM_ROWS - 10 - ${#intro[@]})); (( size >= 3 )) || size=3
+        pages=$(( (${#view[@]} + size - 1) / size )); (( pages > 0 )) || pages=1
+        (( cur < 0 )) || PAGER_PAGE=$((cur / size))
+        (( PAGER_PAGE < pages )) || PAGER_PAGE=$((pages - 1))
+        out=$(
+            UI_FRAME=1
+            ui_draw_header_mini "$title (${#view[@]}$([[ -z "$filter" ]] || echo " of $total with '$filter'"), page $((PAGER_PAGE + 1)) of $pages)"
+            for line in "${intro[@]}"; do printf "    %s\n" "$line"; done
+            printf "    ${T_MUTED}%5s  %-${width}s  %s${T_RESET}\n" "#" "NAME" "$columns"
+            for (( i = PAGER_PAGE * size; i < ${#view[@]} && i < (PAGER_PAGE + 1) * size; i++ )); do
+                row=${view[i]}
+                printf -v line "    %s${T_CYAN}%4d${T_RESET}  ${T_WHITE}%-${width}s${T_RESET}  %s" \
+                    "$([[ -n "${marked[$row]:-}" ]] && echo "$T_GREEN✓$T_RESET" || echo " ")" "$((row + 1))" "${ROW_NAME[row]}" "${ROW_TEXT[row]}"
+                if (( i == cur )); then ui_marked "$line"; printf '\n'; else printf '%s\n' "$line"; fi
+            done
+            [[ ${#view[@]} -gt 0 ]] || log_warn "No peer matches '$filter'."
+            printf "\n    ${T_MUTED}↑ ↓ Enter$([[ "$mode" == "many" ]] && echo "  Space Mark")  [/] Search  [N] Next  [P] Previous  [B] Back${T_RESET}\n"
+            if [[ -n "$message" ]]; then log_error "$message" 2>&1; else printf '\n'; fi
+            if [[ "$input" == /* ]]; then printf "    ${T_CYAN}❯${T_RESET} Part of the name: %s" "${input#/}"
+            else
+                [[ ${#marked[@]} -eq 0 ]] || printf "    ${T_GREEN}%d marked${T_RESET}" "${#marked[@]}"
+                printf "    ${T_CYAN}❯${T_RESET} %s: %s" "$hint" "$input"
+            fi
+        )
+        printf '%s' $'\033[?7l\033[H\033[2K'"${out//$'\n'/$'\n\033[2K'}"$'\033[J\033[?7h'
+        ui_get_key; rc=$?; message=""
+        printf '\n'
+        if (( rc == 2 )); then return 1; fi
 
-    
-    # Add peer to WireGuard (Server side must use /32 for strict routing)
-    wg set wg0 peer "$pub" allowed-ips "${next_ip}/32"
-    
-    # Save to persistent config
-    echo "" >> /etc/wireguard/wg0.conf
-    echo "[Peer]" >> /etc/wireguard/wg0.conf
-    echo "# $peer_name" >> /etc/wireguard/wg0.conf
-    echo "PublicKey = $pub" >> /etc/wireguard/wg0.conf
-    echo "AllowedIPs = ${next_ip}/32" >> /etc/wireguard/wg0.conf
-    
-    # Sync with Web UI Dashboard (Database write)
-    # Encrypt the key so API/Web UI can read it
-    local enc_priv=$(encrypt_peer_key "$priv")
-    db_exec "INSERT OR REPLACE INTO peers (name, public_key, encrypted_private_key, allowed_ips) VALUES ('$peer_name', '$pub', '$enc_priv', '${next_ip}/32');"
-    
-    log_success "Peer '$peer_name' created with IP $next_ip"
-    
-    # Show client config
-    printf "\n    ${T_CYAN}${T_BOLD}Client Configuration:${T_RESET}\n"
-    printf "    ${T_DIM}────────────────────────────────────────────${T_RESET}\n"
-    
-    local server_pubkey=$(cat /etc/wireguard/publickey 2>/dev/null)
-    local server_port=$(grep "ListenPort" /etc/wireguard/wg0.conf | cut -d= -f2 | tr -d ' ')
-    # Detect Endpoint (Strict IPv4 Filter)
-    # Detect Endpoint (Strict IPv4 Filter)
-    local custom_host=$(db_get_config "endpoint_hostname")
-    local server_endpoint=""
-    if [[ -n "$custom_host" ]]; then
-        server_endpoint="$custom_host"
-    else
-        # 1. Try saved WAN IP (Primary)
-        server_endpoint=$(db_get_config "wan_ip")
-        # 2. Try detection if missing
-        [[ -z "$server_endpoint" ]] && server_endpoint=$(detect_public_ip)
-        # 3. Fallback
-        [[ -z "$server_endpoint" ]] && server_endpoint="YOUR_SERVER_IP"
-    fi
-    
-    # Ensure it's a valid IPv4 address OR a valid domain name
-    if [[ ! "$server_endpoint" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]] && [[ ! "$server_endpoint" =~ ^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$ ]]; then
-         # If detection failed or returned junk, prompt user
-         printf "    ${T_DIM}Press ENTER to accept the auto-detected IP/Domain.${T_RESET}\n"
-         server_endpoint=$(prompt "Public IPv4 or Domain" "YOUR_SERVER_IP")
-    fi
-    
-    # Create clients directory if needed
-    mkdir -p "$INSTALL_DIR/clients"
-    chmod 700 "$INSTALL_DIR/clients"
-    chown 1000:1000 "$INSTALL_DIR/clients" 2>/dev/null || true
-    
-    local client_conf="$INSTALL_DIR/clients/${peer_name}.conf"
-    
-    # Create client config
-    local mtu=$(db_get_config "mtu")
-    # Safe MTU for WireGuard over most networks (accounts for overhead)
-    [[ -z "$mtu" ]] && mtu="1380"
-    
-    cat << CLIENTCONF > "$client_conf"
-[Interface]
-PrivateKey = $priv
-Address = ${next_ip}/${mask}
-DNS = 1.1.1.1, 8.8.8.8
-MTU = $mtu
+        case "$KEY" in
+            UP)   if (( ${#view[@]} > 0 )); then
+                      if (( cur < 0 )); then cur=$((PAGER_PAGE * size)); else cur=$(( (cur + ${#view[@]} - 1) % ${#view[@]} )); fi
+                  fi; continue ;;
+            DOWN) if (( ${#view[@]} > 0 )); then
+                      if (( cur < 0 )); then cur=$((PAGER_PAGE * size)); else cur=$(( (cur + 1) % ${#view[@]} )); fi
+                  fi; continue ;;
+            RIGHT|LEFT) if [[ "$KEY" == RIGHT ]]; then rc=n; else rc=p; fi ;;
+            OTHER) continue ;;
+            $'\x7f'|$'\b') input="${input%?}"; continue ;;
+            $'\x1b') if [[ -n "$input" ]]; then input=""; continue; fi; return 1 ;;
+            "") rc=enter ;;
+            *) rc="${KEY,,}"
+               # Single letters are commands, everything after a first number is text.
+               if [[ -n "$input" || "$rc" != [bqnp\ ] ]]; then input+="$KEY"; continue; fi ;;
+        esac
+        case "$rc" in
+            b|q) return 1 ;;
+            n) cur=-1; (( PAGER_PAGE + 1 >= pages )) || PAGER_PAGE=$((PAGER_PAGE + 1)); continue ;;
+            p) cur=-1; (( PAGER_PAGE == 0 )) || PAGER_PAGE=$((PAGER_PAGE - 1)); continue ;;
+            " ")
+                [[ "$mode" == "many" ]] && (( cur >= 0 )) || continue
+                row=${view[cur]}
+                if [[ -n "${marked[$row]:-}" ]]; then unset "marked[$row]"; else marked[$row]=1; fi
+                cur=$(( (cur + 1) % ${#view[@]} )); continue ;;
+        esac
 
-[Peer]
-PublicKey = $server_pubkey
-AllowedIPs = 0.0.0.0/0
-Endpoint = ${server_endpoint}:${server_port}
-PersistentKeepalive = 25
-CLIENTCONF
+        # Enter
+        if [[ "$input" == /* ]]; then
+            filter="${input#/}"; input="" view=() cur=-1; PAGER_PAGE=0
+            for i in "${!ROW_NAME[@]}"; do [[ "${ROW_NAME[i],,}" == *"${filter,,}"* ]] && view+=("$i"); done
+            (( ${#view[@]} != 1 )) || cur=0
+            continue
+        fi
+        if [[ -n "$input" ]]; then
+            # "all" means all that are shown, not those that the search left out.
+            if [[ "${input,,}" =~ ^\ *all\ *$ && "$mode" == "many" && ${#view[@]} -gt 0 ]]; then chosen=$(printf '%s\n' "${view[@]}")
+            elif ! chosen=$(parse_selection "$input" "$total") || [[ -z "$chosen" ]] || [[ "$mode" == "one" && "$chosen" == *$'\n'* ]]; then
+                message="Invalid selection. Use numbers from 1 to $total."; input=""; continue
+            fi
+        elif (( ${#marked[@]} == 0 )); then
+            (( cur >= 0 )) || continue
+            chosen="${view[cur]}"
+        else chosen=""; fi
+        while read -r i; do PICKED+=("${ROW_NAME[i]}"); done < <({ [[ -z "$chosen" ]] || echo "$chosen"; [[ ${#marked[@]} -eq 0 ]] || printf '%s\n' "${!marked[@]}"; } | sort -nu)
+        return 0
+    done
+}
 
-    chmod 600 "$client_conf"
-    chown 1000:1000 "$client_conf" 2>/dev/null || true
-    
-    log_success "Peer '$peer_name' created. Config saved to $client_conf"
-    
-    # Show QR Code automatically
-    printf "\n    ${T_CYAN}${T_BOLD}Scan QR Code:${T_RESET}\n"
-    qrencode -t UTF8 -r "$client_conf" | less -R -K -P "Scan QR (Press Q to continue)"
-    
+# Shows every name before anything is deleted, then asks.
+delete_peers_confirmed() {
+    local names=("$@") total=$# size i shown=0 done_=0 failed=0
+    get_term_size; size=$((TERM_ROWS - 9))
+    while (( shown < total )); do
+        ui_draw_header_mini "Delete $total peer(s)"
+        for (( i = shown; i < total && i < shown + size; i++ )); do printf "      %4d  %s\n" "$((i + 1))" "${names[$i]}"; done
+        shown=$i
+        if (( shown < total )); then
+            printf "\n    ${T_DIM}$((total - shown)) more. Any key: next page, Q: cancel${T_RESET}"
+            case "$(read_key_static)" in q|Q|$'\x1b') return 1 ;; esac
+        fi
+    done
     printf "\n"
+    ui_confirm "Delete these $total peer(s) permanently? They lose access at once." || return 1
+    if (( total > 5 )); then ui_confirm "Really delete all $total? This cannot be undone." || return 1; fi
+    for i in "${names[@]}"; do
+        if remove_peer_core "$i" true; then
+            done_=$((done_ + 1)); printf "    ${T_GREEN}✓${T_RESET} Deleted: %s\n" "$i"
+        else
+            failed=$((failed + 1)); log_error "Not deleted: $i ($PEER_ERR)"
+        fi
+    done
+    [[ $done_ -gt 0 ]] && log_success "Deleted $done_ peer(s)."
+    [[ $failed -gt 0 ]] && log_error "$failed peer(s) could not be deleted."
     wait_key
+    return 0
+}
+
+# Text on stdin, in less when it exists. LESS is cleared: -F would close short pages at once.
+peer_show_text() {
+    if command -v less &>/dev/null; then LESS="" less -R -K -P "Arrow keys to scroll, Q to close"; else cat; wait_key; fi
+}
+
+peer_show_qr() {
+    local file="$CLIENT_DIR/$1.conf"
+    if [[ ! -f "$file" ]]; then
+        log_error "There is no client file for '$1'. Use 'Rotate Key' to create a new one."; wait_key; return 1
+    fi
+    if ! command -v qrencode &>/dev/null; then log_error "qrencode is not installed."; wait_key; return 1; fi
+    qrencode -t UTF8 -r "$file" | peer_show_text
+}
+
+peer_show_config() {
+    local file="$CLIENT_DIR/$1.conf"
+    if [[ ! -f "$file" ]]; then
+        log_error "There is no client file for '$1'. Use 'Rotate Key' to create a new one."; wait_key; return 1
+    fi
+    ui_clear
+    peer_show_text < "$file"
+}
+
+# New clients need an address to dial. Ask once when it cannot be detected.
+ask_endpoint_if_unknown() {
+    [[ -n "$(get_endpoint_host)" ]] && return 0
+    log_warn "The public address of this server could not be detected."
+    local host; host=$(ui_prompt "Public IPv4 address or domain name")
+    if [[ -z "$host" ]] || ! valid_endpoint_host "$host"; then log_error "Not a valid address. Nothing was created."; return 1; fi
+    if valid_ipv4 "$host"; then db_set_config wan_ip "$host"; else db_set_config endpoint_hostname "$host"; fi
+}
+
+# ask_days: prints 1-365, or fails.
+ask_days() {
+    local days; days=$(ui_prompt "Days until it expires (1-365)" "7")
+    if ! [[ "$days" =~ ^[0-9]{1,3}$ ]] || (( 10#$days < 1 || 10#$days > 365 )); then
+        log_error "Enter a whole number from 1 to 365. Nothing was created."
+        return 1
+    fi
+    echo "$((10#$days))"
 }
 
 # Add Temporary Peer Wizard (with expiry)
 add_temp_peer_wizard() {
     ui_draw_header_mini "Add Temporary Peer"
-    
-    if ! wg show wg0 >/dev/null 2>&1; then
-        log_error "WireGuard interface (wg0) is down."
-        log_info "Please start WireGuard first."
+    if ! wg_is_up; then
+        log_error "WireGuard interface (wg0) is down. Start it first."
         wait_key
         return
     fi
-    
-    local peer_name=$(ui_prompt "Peer name (e.g., guest-john)")
-    [[ -z "$peer_name" ]] && return
-    
-    if [[ ! "$peer_name" =~ ^[a-zA-Z0-9_-]+$ ]]; then
-        log_error "Invalid name. Alphanumeric only."
-        wait_key
-        return
-    fi
-    
-    # Check for name collision
-    if [[ -f "$DB_PATH" ]]; then
-        local exists=$(db_query "SELECT COUNT(*) FROM peers WHERE name='$peer_name';")
-        if [[ "$exists" -gt 0 ]] || [[ -f "$INSTALL_DIR/clients/${peer_name}.conf" ]]; then
-            log_warn "Peer '$peer_name' already exists."
-            if ! confirm "Overwrite/Re-add peer?"; then
-                return
-            fi
-            remove_peer_core "$peer_name" "true"
-        fi
-    fi
-    
-    printf "\n    ${T_CYAN}How many days should this access last?${T_RESET}\n"
-    local days=$(ui_prompt "Days (1-365, default: 7)")
-    [[ -z "$days" ]] && days=7
-    
-    # Validate days input
-    if ! [[ "$days" =~ ^[0-9]+$ ]] || [[ "$days" -lt 1 ]] || [[ "$days" -gt 365 ]]; then
-        log_error "Invalid days. Using default of 7."
-        days=7
-    fi
-    
-    log_info "Creating temporary peer '$peer_name' (expires in $days days)..."
-    
-    # Generate keys
-    local priv=$(wg genkey)
-    local pub=$(echo "$priv" | wg pubkey)
-    
-    # Authoritative IP Allocation
-    local next_ip=$(db_allocate_ip)
-    if [[ -z "$next_ip" ]]; then
-        log_error "Subnet reached maximum capacity. Cannot allocate IP."
-        wait_key
-        return 1
-    fi
-    local mask=$(db_get_config "subnet_cidr" | cut -d/ -f2 || echo "24")
 
-    
-    # Add peer to WireGuard
-    wg set wg0 peer "$pub" allowed-ips "${next_ip}/32"
-    
-    # Save to persistent config
-    echo "" >> /etc/wireguard/wg0.conf
-    echo "[Peer]" >> /etc/wireguard/wg0.conf
-    echo "# $peer_name (TEMP - Expires: $(date -d "+$days days" +%Y-%m-%d))" >> /etc/wireguard/wg0.conf
-    echo "PublicKey = $pub" >> /etc/wireguard/wg0.conf
-    echo "AllowedIPs = ${next_ip}/32" >> /etc/wireguard/wg0.conf
-    
-    # Sync with Web UI Dashboard
-    local enc_priv=$(encrypt_peer_key "$priv")
-    db_exec "INSERT OR REPLACE INTO peers (name, public_key, encrypted_private_key, allowed_ips, expires_at) VALUES ('$peer_name', '$pub', '$enc_priv', '${next_ip}/32', datetime('+$days days'));"
-
-    
-    # Create clients directory if needed
-    mkdir -p "$INSTALL_DIR/clients"
-    chmod 700 "$INSTALL_DIR/clients"
-    chown 1000:1000 "$INSTALL_DIR/clients" 2>/dev/null || true
-    
-    local client_conf="$INSTALL_DIR/clients/${peer_name}.conf"
-    
-    # Generate client config
-    local server_pubkey=$(cat /etc/wireguard/publickey 2>/dev/null)
-    local server_port=$(grep "ListenPort" /etc/wireguard/wg0.conf | cut -d= -f2 | tr -d ' ')
-    
-    local custom_host=$(db_get_config "endpoint_hostname")
-    local server_endpoint=""
-    if [[ -n "$custom_host" ]]; then
-        server_endpoint="$custom_host"
-    else
-        # 1. Try saved WAN IP (Primary)
-        server_endpoint=$(db_get_config "wan_ip")
-        # 2. Try detection if missing
-        [[ -z "$server_endpoint" ]] && server_endpoint=$(detect_public_ip)
-        # 3. Fallback
-        [[ -z "$server_endpoint" ]] && server_endpoint="YOUR_SERVER_IP"
+    local name days expires
+    name=$(ui_prompt "Peer name (e.g., guest-john)")
+    [[ -z "$name" ]] && return
+    if ! valid_peer_name "$name"; then
+        log_error "Invalid name. Use letters, numbers, - and _ (max 32)."; wait_key; return
     fi
-    
-    if [[ ! "$server_endpoint" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]] && [[ ! "$server_endpoint" =~ ^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$ ]]; then
-         printf "    ${T_DIM}Press ENTER to accept the auto-detected IP/Domain.${T_RESET}\n"
-         server_endpoint=$(prompt "Public IPv4 or Domain" "YOUR_SERVER_IP")
+    if peer_exists "$name"; then
+        log_error "Peer '$name' already exists. Remove it first or use another name."; wait_key; return
     fi
-    
-    local mtu=$(db_get_config "mtu")
-    [[ -z "$mtu" ]] && mtu="1380"
+    days=$(ask_days) && ask_endpoint_if_unknown || { wait_key; return; }
 
-    cat << CLIENTCONF > "$client_conf"
-[Interface]
-PrivateKey = $priv
-Address = ${next_ip}/${mask}
-DNS = 1.1.1.1, 8.8.8.8
-MTU = $mtu
-
-[Peer]
-PublicKey = $server_pubkey
-AllowedIPs = 0.0.0.0/0
-Endpoint = ${server_endpoint}:${server_port}
-PersistentKeepalive = 25
-CLIENTCONF
-
-    chmod 600 "$client_conf"
-    chown 1000:1000 "$client_conf" 2>/dev/null || true
-    
-    # Save expiry metadata
-    local expiry_date=$(date -d "+$days days" +%s)
-    echo "$expiry_date" > "${client_conf}.expiry"
-    
-    log_success "Temporary peer '$peer_name' created!"
-    local tz=$(date +%Z)
-    printf "    ${T_YELLOW}⚠ Expires: $(date -d "+$days days" "+%Y-%m-%d %H:%M") ($tz)${T_RESET}\n"
-    
-    # Show QR Code
-    printf "\n    ${T_CYAN}${T_BOLD}Scan QR Code:${T_RESET}\n"
-    qrencode -t UTF8 -r "$client_conf" | less -R -K -P "Scan QR (Press Q to continue)"
-    
-    printf "\n"
-    wait_key
+    expires=$(( $(date +%s) + days * 86400 ))
+    if ! peer_add_core "$name" "" "$expires"; then
+        log_error "Peer was not created: $PEER_ERR"; wait_key; return
+    fi
+    log_success "Temporary peer '$name' created with IP $PEER_IP"
+    printf "    ${T_YELLOW}It is deleted automatically after %s${T_RESET}\n\n" "$(date -d "@$expires" '+%Y-%m-%d %H:%M %Z')"
+    cat "$CLIENT_DIR/$name.conf"
+    ui_wait_key "Press any key to show the QR code..."
+    peer_show_qr "$name"
 }
 
 # Add Bulk Peers Wizard
 add_bulk_peers_wizard() {
     ui_draw_header_mini "Add Bulk Peers"
-    
-    if ! wg show wg0 >/dev/null 2>&1; then
-        log_error "WireGuard interface (wg0) is down."
-        log_info "Please start WireGuard first."
+    if ! wg_is_up; then
+        log_error "WireGuard interface (wg0) is down. Start it first."
         wait_key
         return
     fi
-    
-    printf "    ${T_CYAN}Create multiple peers at once${T_RESET}\n\n"
-    printf "    ${T_DIM}Note: Supports comma-separated list (e.g., 'saman, sina')${T_RESET}\n"
-    local input=$(ui_prompt "Peer name(s) or prefix(es)")
-    [[ -z "$input" ]] && return
-    
-    # Split input by comma and clean up spaces
-    IFS=',' read -ra items <<< "$input"
-    
-    # Validate each item
+    printf "    ${T_DIM}One or more names, separated by commas (e.g., office, sina).${T_RESET}\n"
+    printf "    ${T_DIM}With more than one peer per name they become office-1, office-2, ...${T_RESET}\n\n"
+
+    local input count type expires=0 days item name n created=0 skipped=0 names=()
+    local -a items
+    input=$(ui_prompt "Name(s)")
+    IFS=', ' read -ra items <<< "$input"
+    [[ ${#items[@]} -eq 0 ]] && return
+
+    count=$(ui_prompt "How many peers per name? (1-50)" "1")
+    if ! [[ "$count" =~ ^[0-9]{1,2}$ ]] || (( 10#$count < 1 || 10#$count > 50 )); then
+        log_error "Enter a whole number from 1 to 50. Nothing was created."; wait_key; return
+    fi
+    count=$((10#$count))
     for item in "${items[@]}"; do
-        local clean_item=$(echo "$item" | tr -d ' ')
-        if [[ ! "$clean_item" =~ ^[a-zA-Z0-9_-]+$ ]]; then
-            log_error "Invalid entry: '$clean_item'. Alphanumeric only."
-            wait_key
-            return
-        fi
-    done
-    
-    local count=$(ui_prompt "How many peers per name/prefix? (1-50)")
-    [[ -z "$count" ]] && return
-    
-    if ! [[ "$count" =~ ^[0-9]+$ ]] || [[ "$count" -lt 1 ]] || [[ "$count" -gt 50 ]]; then
-        log_error "Invalid count. Must be 1-50."
-        wait_key
-        return
-    fi
-    
-    printf "\n    ${T_CYAN}Peer type:${T_RESET}\n"
-    printf "    [1] Permanent (no expiry)\n"
-    printf "    [2] Temporary (with expiry)\n"
-    printf "\n"
-    local type_choice=$(ui_prompt "Select type (1 or 2)")
-    
-    local days=0
-    if [[ "$type_choice" == "2" ]]; then
-        days=$(ui_prompt "Days until expiry (1-365, default: 7)")
-        [[ -z "$days" ]] && days=7
-        if ! [[ "$days" =~ ^[0-9]+$ ]] || [[ "$days" -lt 1 ]] || [[ "$days" -gt 365 ]]; then
-            days=7
-        fi
-    fi
-    
-    if ! confirm "Create bulk peers for: ${items[*]} ($count each)?"; then
-        log_info "Cancelled."
-        wait_key
-        return
-    fi
-    
-    log_info "Creating peers..."
-    
-    local mask=$(db_get_config "subnet_cidr" | cut -d/ -f2 || echo "24")
-    local server_pubkey=$(cat /etc/wireguard/publickey 2>/dev/null)
-    local server_port=$(grep "ListenPort" /etc/wireguard/wg0.conf | cut -d= -f2 | tr -d ' ')
-    
-    local custom_host=$(db_get_config "endpoint_hostname")
-    local server_endpoint=""
-    if [[ -n "$custom_host" ]]; then
-        server_endpoint="$custom_host"
-    else
-        # 1. Try saved WAN IP (Primary)
-        server_endpoint=$(db_get_config "wan_ip")
-        # 2. Try detection if missing
-        [[ -z "$server_endpoint" ]] && server_endpoint=$(detect_public_ip)
-        # 3. Fallback
-        [[ -z "$server_endpoint" ]] && server_endpoint="YOUR_SERVER_IP"
-    fi
-    
-    mkdir -p "$INSTALL_DIR/clients"
-    chown 1000:1000 "$INSTALL_DIR/clients" 2>/dev/null || true
-    local total_created=0
-    
-    for item in "${items[@]}"; do
-        local prefix=$(echo "$item" | tr -d ' ')
-        for ((n=1; n<=count; n++)); do
-            local peer_name="${prefix}"
-            [[ "$count" -gt 1 ]] && peer_name="${prefix}-${n}"
-            
-            # Check for collision
-            if [[ -f "$INSTALL_DIR/clients/${peer_name}.conf" ]]; then
-                log_warn "Peer '$peer_name' already exists. Skipping."
-                continue
+        [[ -z "$item" ]] && continue
+        for (( n = 1; n <= count; n++ )); do
+            name="$item"; [[ $count -gt 1 ]] && name="$item-$n"
+            if ! valid_peer_name "$name"; then
+                log_error "Invalid name '$name'. Use letters, numbers, - and _ (max 32). Nothing was created."
+                wait_key
+                return
             fi
-
-            local next_ip=$(db_allocate_ip)
-            if [[ -z "$next_ip" ]]; then
-                log_error "Subnet full. Created $total_created peers."
-                break 2
-            fi
-
-            local priv=$(wg genkey)
-            local pub=$(echo "$priv" | wg pubkey)
-            
-            # Add to WireGuard
-            wg set wg0 peer "$pub" allowed-ips "${next_ip}/32" 2>/dev/null
-            
-            # Append to config
-            echo "" >> /etc/wireguard/wg0.conf
-            echo "[Peer]" >> /etc/wireguard/wg0.conf
-            if [[ "$days" -gt 0 ]]; then
-                echo "# $peer_name (TEMP - Expires: $(date -d "+$days days" +%Y-%m-%d))" >> /etc/wireguard/wg0.conf
-            else
-                echo "# $peer_name" >> /etc/wireguard/wg0.conf
-            fi
-            echo "PublicKey = $pub" >> /etc/wireguard/wg0.conf
-            echo "AllowedIPs = ${next_ip}/32" >> /etc/wireguard/wg0.conf
-            
-            # Sync with Database
-            local enc_priv=$(encrypt_peer_key "$priv")
-            db_exec "INSERT OR REPLACE INTO peers (name, public_key, encrypted_private_key, allowed_ips) VALUES ('$peer_name', '$pub', '$enc_priv', '${next_ip}/32');"
-
-            # Create client config
-            local mtu=$(db_get_config "mtu")
-            [[ -z "$mtu" ]] && mtu="1380"
-            
-            local client_conf="$INSTALL_DIR/clients/${peer_name}.conf"
-            cat << CLIENTCONF > "$client_conf"
-[Interface]
-PrivateKey = $priv
-Address = ${next_ip}/${mask}
-DNS = 1.1.1.1, 8.8.8.8
-MTU = $mtu
-
-[Peer]
-PublicKey = $server_pubkey
-AllowedIPs = 0.0.0.0/0
-Endpoint = ${server_endpoint}:${server_port}
-PersistentKeepalive = 25
-CLIENTCONF
-            chmod 600 "$client_conf"
-            chown 1000:1000 "$client_conf" 2>/dev/null || true
-            
-            # Save expiry if temporary
-            if [[ "$days" -gt 0 ]]; then
-                local expiry_date=$(date -d "+$days days" +%s)
-                echo "$expiry_date" > "${client_conf}.expiry"
-            fi
-            
-            ((total_created++))
-            printf "    ${T_GREEN}✓${T_RESET} Created: $peer_name ($next_ip)\n"
+            names+=("$name")
         done
     done
-    
-    log_success "Created $total_created peers successfully!"
-    printf "    ${T_DIM}Configs saved to $INSTALL_DIR/clients/${T_RESET}\n"
-    
-    printf "\n"
+    [[ ${#names[@]} -eq 0 ]] && return
+
+    printf "\n    [1] Permanent (no expiry)\n    [2] Temporary (with expiry)\n\n"
+    if ! type=$(pick_index 2); then log_info "Cancelled."; wait_key; return; fi
+    if [[ "$type" == "1" ]]; then
+        days=$(ask_days) || { wait_key; return; }
+        expires=$(( $(date +%s) + days * 86400 ))
+    fi
+    ask_endpoint_if_unknown || { wait_key; return; }
+    if ! ui_confirm "Create ${#names[@]} peer(s)?"; then log_info "Cancelled."; wait_key; return; fi
+
+    for name in "${names[@]}"; do
+        if peer_exists "$name"; then
+            log_warn "Skipped '$name': it already exists."; skipped=$((skipped + 1)); continue
+        fi
+        if ! peer_add_core "$name" "" "$expires"; then
+            log_error "Stopped at '$name': $PEER_ERR"; break
+        fi
+        created=$((created + 1))
+        printf "    ${T_GREEN}✓${T_RESET} Created: %s (%s)\n" "$name" "$PEER_IP"
+    done
+
+    if [[ $created -gt 0 ]]; then
+        log_success "Created $created of ${#names[@]} peer(s), $skipped skipped."
+        [[ $expires -gt 0 ]] && log_info "They are deleted automatically after $(date -d "@$expires" '+%Y-%m-%d %H:%M %Z')."
+        printf "    ${T_DIM}Client files: %s/${T_RESET}\n" "$CLIENT_DIR"
+    else
+        log_warn "No peer was created."
+    fi
     wait_key
 }
 
 # Bulk Remove Peers Wizard
 remove_bulk_peers_wizard() {
-    ui_draw_header_mini "Bulk Remove Peers"
-    
-    local client_dir="$INSTALL_DIR/clients"
-    
-    if [[ ! -d "$client_dir" ]] || [[ -z "$(ls -A "$client_dir"/*.conf 2>/dev/null)" ]]; then
-        log_warn "No peers to remove."
-        wait_key
-        return
-    fi
-    
-    local configs=("$client_dir"/*.conf)
-    
-    printf "    ${T_CYAN}Enter peer numbers to remove (space-separated):${T_RESET}\n\n"
-    
-    local i=1
-    local files=()
-    for conf in "${configs[@]}"; do
-        [[ -e "$conf" ]] || continue
-        local name=$(basename "$conf" .conf)
-        local ip=$(grep "Address" "$conf" 2>/dev/null | cut -d= -f2 | tr -d ' ')
-        printf "    ${T_GREEN}[%d]${T_RESET} %-20s ${T_DIM}%s${T_RESET}\n" "$i" "$name" "$ip"
-        files[$i]="$conf"
-        ((i++))
-    done
-    
-    printf "\n"
-    printf "    ${T_DIM}Example: '1 3 5' removes peers 1, 3, and 5${T_RESET}\n"
-    printf "    ${T_DIM}Enter 'all' to remove ALL peers${T_RESET}\n\n"
-    
-    local selection=$(ui_prompt "Numbers to remove")
-    [[ -z "$selection" ]] && return
-    
-    local to_remove=()
-    
-    if [[ "$selection" == "all" ]]; then
-        for ((j=1; j<i; j++)); do
-            to_remove+=($j)
-        done
-    else
-        for num in $selection; do
-            if [[ "$num" =~ ^[0-9]+$ ]] && [[ $num -ge 1 ]] && [[ $num -lt $i ]]; then
-                to_remove+=($num)
-            fi
-        done
-    fi
-    
-    if [[ ${#to_remove[@]} -eq 0 ]]; then
-        log_error "No valid selections."
-        wait_key
-        return
-    fi
-    
-    printf "\n    ${T_YELLOW}⚠ About to remove ${#to_remove[@]} peer(s)${T_RESET}\n"
-    
-    if ! confirm "Proceed?"; then
-        log_info "Cancelled."
-        wait_key
-        return
-    fi
-    
-    local removed=0
-    for idx in "${to_remove[@]}"; do
-        local target="${files[$idx]}"
-        local name=$(basename "$target" .conf)
-        
-        if [[ -f "$DB_PATH" ]]; then
-            # Archive data to historical_usage
-            # Calculate total usage = stored total + current rx/tx
-            # Current rx/tx will be reset on delete, so we grab them now
-            # Note: We can't easily get live WG stats here for every peer efficiently without parsing 'wg show' dump
-            # relying on what's in DB (total + last sync) is safest/fastest.
-            # Ideally we sync one last time.
-            
-            # Simple archive: copy values from peers table
-            db_exec "INSERT INTO historical_usage (peer_name, public_key, rx_bytes, tx_bytes) 
-                     SELECT name, public_key, total_rx_bytes + rx_bytes, total_tx_bytes + tx_bytes FROM peers WHERE name='$name';"
-        fi
-
-        # Use core removal logic (handles API delegation and local cleanup)
-        remove_peer_core "$name" "true"
-        
-        ((removed++))
-        printf "    ${T_RED}✗${T_RESET} Removed: $name\n"
-    done
-    
-    log_success "Removed $removed peer(s)."
-    
-    printf "\n"
-    wait_key
+    PAGER_PAGE=0
+    load_peer_rows
+    peer_pager many "Bulk Remove Peers" "$(printf '%-16s %s' IP STATUS)" || return
+    delete_peers_confirmed "${PICKED[@]}"
 }
 
-# View Usage Screen - Shows bandwidth per peer
+# View Usage Screen - usage per peer as a table or as bars, refreshed every 2 s
 view_usage_screen() {
+    local view="table" page=0 rows=() row pages size key rest rc i width frame
+    local name bytes used lim left st color bar max active deleted
     while true; do
-        ui_draw_header_mini "Bandwidth Usage"
-        
-        local client_dir="$INSTALL_DIR/clients"
-        
-        if ! wg show wg0 &>/dev/null; then
-            log_warn "WireGuard not running. Cannot fetch live transfer stats."
-            wait_key
-            return
-        fi
-        
-        if [[ ! -f "$DB_PATH" ]]; then
-            log_warn "Database required for bandwidth tracking."
-            wait_key
-            return
-        fi
+        usage_collect
+        rows=(); while IFS= read -r row; do [[ -n "$row" ]] && rows+=("$row"); done < <(
+            if [[ "$view" == "table" ]]; then usage_table; else usage_table | sort -t'|' -k2,2nr -k1,1; fi)
+        active=$(printf '%s\n' "${rows[@]}" | awk -F'|' '{ s += $2; if ($2 > m) m = $2 } END { printf "%.0f %.0f", s, m }')
+        max="${active#* }"; active="${active% *}"
+        deleted=$(db_query "SELECT COALESCE(SUM(rx_bytes+tx_bytes),0) FROM historical_usage;")
 
-        printf "    ${T_CYAN}${T_BOLD}Peer Bandwidth Usage${T_RESET}\n"
-        printf "    ${T_DIM}──────────────────────────────────────────────────────────────────────────${T_RESET}\n"
-        printf "    ${T_WHITE}%-18s %12s %12s %14s %14s${T_RESET}\n" "PEER" "USED" "LIMIT" "REMAINING" "STATUS"
-        printf "    ${T_DIM}──────────────────────────────────────────────────────────────────────────${T_RESET}\n"
-        
-        # 1. Fetch persistent totals and limits from DB
-        # name|public_key|total_rx|total_tx|limit_gb
-        local query="SELECT name, public_key, COALESCE(total_rx_bytes, 0), COALESCE(total_tx_bytes, 0), COALESCE(data_limit_gb, 0) FROM peers WHERE disabled=0 ORDER BY name;"
-        
-        # 2. Fetch Live Stats
-        declare -A live_rx
-        declare -A live_tx
-        if command -v wg &>/dev/null && ip link show wg0 &>/dev/null; then
-            while read -r pub rx tx; do
-                [[ -z "$pub" ]] && continue
-                live_rx["$pub"]=$rx
-                live_tx["$pub"]=$tx
-            done < <(wg show wg0 transfer)
-        fi
-        
-        local total_cluster_rx=0
-        local total_cluster_tx=0
-
-        while IFS='|' read -r name pub db_rx db_tx limit_gb; do
-            local cur_rx=${live_rx["$pub"]:-0}
-            local cur_tx=${live_tx["$pub"]:-0}
-            
-            # Cumulative
-            local total_rx=$((db_rx + cur_rx))
-            local total_tx=$((db_tx + cur_tx))
-            local total_usage=$((total_rx + total_tx))
-            
-            total_cluster_rx=$((total_cluster_rx + total_rx))
-            total_cluster_tx=$((total_cluster_tx + total_tx))
-            
-            local used_hr=$(numfmt --to=iec --suffix=B $total_usage 2>/dev/null || echo "${total_usage}B")
-            local limit_str="∞"
-            local rem_str="∞"
-            local status_str="${T_GREEN}OK${T_RESET}"
-            
-            if [[ "$limit_gb" -gt 0 ]]; then
-                limit_str="${limit_gb}GB"
-                local limit_bytes=$((limit_gb * 1024 * 1024 * 1024))
-                
-                if [[ $total_usage -ge $limit_bytes ]]; then
-                    status_str="${T_RED}OVER${T_RESET}"
-                    rem_str="0B"
-                else
-                    local rem_bytes=$((limit_bytes - total_usage))
-                    rem_str=$(numfmt --to=iec --suffix=B $rem_bytes 2>/dev/null || echo "${rem_bytes}B")
-                    
-                    # Calculate %
-                    if [[ $limit_bytes -gt 0 ]]; then
-                        local pct=$((total_usage * 100 / limit_bytes))
-                        if [[ $pct -ge 90 ]]; then status_str="${T_YELLOW}${pct}%${T_RESET}"; 
-                        else status_str="${T_GREEN}${pct}%${T_RESET}"; fi
-                    fi
-                fi
-            fi
-            
-            # Truncate name
-            name="${name:0:18}"
-            
-            printf "    %-18s %12s %12s %14s %14s\n" "$name" "$used_hr" "$limit_str" "$rem_str" "$status_str"
-            
-        done < <(sqlite3 "$DB_PATH" "$query")
-        
-        printf "    ${T_DIM}──────────────────────────────────────────────────────────────────────────${T_RESET}\n"
-        local historical_rx=0
-        local historical_tx=0
-        if [[ -f "$DB_PATH" ]]; then
-             local h_rx=$(sqlite3 "$DB_PATH" "SELECT SUM(rx_bytes) FROM historical_usage;")
-             local h_tx=$(sqlite3 "$DB_PATH" "SELECT SUM(tx_bytes) FROM historical_usage;")
-             [[ -n "$h_rx" ]] && historical_rx=$h_rx
-             [[ -n "$h_tx" ]] && historical_tx=$h_tx
-        fi
-        
-        local grand_total=$((total_cluster_rx + total_cluster_tx + historical_rx + historical_tx))
-        local grand_total_hr=$(numfmt --to=iec --suffix=B $grand_total 2>/dev/null || echo "${grand_total}B")
-        printf "    ${T_WHITE}%-18s %12s${T_RESET}\n" "TOTAL TRAFFIC" "$grand_total_hr"
-        
-        printf "\n    ${T_CYAN}[G]${T_RESET} Show Graph  ${T_CYAN}[H]${T_RESET} Historical Data  ${T_CYAN}[B]${T_RESET} Back\n"
-        printf "\n    ${T_DIM}Auto-refreshing every 2s...${T_RESET}"
-        
-        # Read key with 2 second timeout for auto-refresh
-        local key=""
-        read -s -n 1 -t 2 key || true
-        
-        case "$key" in
-            g|G) show_bandwidth_graph ;;
-            h|H) show_historical_usage ;;
-            b|B|$'\x1b') return ;;
-            "") ;; # Loop to refresh on timeout
-        esac
-    done
-}
-
-# View Historical Usage (for deleted peers)
-show_historical_usage_deleted_peers() {
-    if [[ ! -f "$DB_PATH" ]]; then
-        ui_draw_header_mini "Historical Usage"
-        log_warn "Database not found. Historical data requires database."
-        wait_key
-        return
-    fi
-    
-    while true; do
-        ui_draw_header_mini "Historical Usage (Deleted Peers)"
-        
-        printf "    ${T_CYAN}${T_BOLD}Archived Traffic Data${T_RESET}\n"
-        printf "    ${T_DIM}────────────────────────────────────────────────────────${T_RESET}\n"
-        printf "    ${T_WHITE}%-20s %12s %12s %19s${T_RESET}\n" "PEER" "TOTAL RX" "TOTAL TX" "DELETED AT"
-        printf "    ${T_DIM}────────────────────────────────────────────────────────${T_RESET}\n"
-        
-        # Query DB using sqlite3 formatted output
-        local count=0
-        while IFS='|' read -r name rx tx del_at; do
-             local rx_hr=$(numfmt --to=iec --suffix=B $rx 2>/dev/null || echo "${rx}B")
-             local tx_hr=$(numfmt --to=iec --suffix=B $tx 2>/dev/null || echo "${tx}B")
-             
-             printf "    %-20s %12s %12s %19s\n" "$name" "$rx_hr" "$tx_hr" "$del_at"
-             ((count++))
-        done < <(sqlite3 "$DB_PATH" "SELECT peer_name, rx_bytes, tx_bytes, deleted_at FROM historical_usage ORDER BY deleted_at DESC LIMIT 20;")
-        
-        if [[ $count -eq 0 ]]; then
-             printf "    ${T_DIM}No historical records found.${T_RESET}\n"
-        fi
-        
-        printf "\n    ${T_CYAN}[C]${T_RESET} Clear History  ${T_CYAN}[Enter]${T_RESET} Back\n"
-        printf "\n${T_CYAN}❯${T_RESET} "
-        
-        local key=$(read_key)
-        if [[ "$key" == "c" || "$key" == "C" ]]; then
-            if confirm "Clear all historical data?"; then
-                db_exec "DELETE FROM historical_usage;"
-                log_success "History cleared."
-                sleep 0.5
-            fi
-        else
-            return
-        fi
-    done
-}
-
-# ASCII Bar Graph for Bandwidth
-show_bandwidth_graph() {
-    ui_draw_header_mini "Bandwidth Graph"
-    
-    printf "    ${T_CYAN}${T_BOLD}Select Time Range:${T_RESET}\n\n"
-    printf "    [1] Last 24 Hours (hourly)\n"
-    printf "    [2] Last 7 Days (daily)\n"
-    printf "    [3] Last 30 Days (daily)\n\n"
-    
-    local choice=$(ui_prompt "Select range")
-    
-    local query=""
-    local title=""
-    local bars=24
-    
-    case "$choice" in
-        1)
-            title="Last 24 Hours"
-            bars=24
-            query="SELECT timestamp, SUM(rx_bytes + tx_bytes) as total FROM bandwidth_hourly 
-                   WHERE timestamp > strftime('%s', 'now') - 86400 
-                   GROUP BY timestamp ORDER BY timestamp;"
-            ;;
-        2)
-            title="Last 7 Days"
-            bars=7
-            query="SELECT date, SUM(rx_bytes + tx_bytes) as total FROM bandwidth_daily 
-                   WHERE date > date('now', '-7 days') 
-                   GROUP BY date ORDER BY date;"
-            ;;
-        3)
-            title="Last 30 Days"
-            bars=30
-            query="SELECT date, SUM(rx_bytes + tx_bytes) as total FROM bandwidth_daily 
-                   WHERE date > date('now', '-30 days') 
-                   GROUP BY date ORDER BY date;"
-            ;;
-        *)
-            return
-            ;;
-    esac
-    
-    ui_clear
-    ui_draw_header_mini "Bandwidth: $title"
-    
-    printf "\n    ${T_CYAN}${T_BOLD}$title - Total Network Usage${T_RESET}\n"
-    printf "    ${T_DIM}────────────────────────────────────────────────────────${T_RESET}\n\n"
-    
-    # Get data
-    local -a values=()
-    local -a labels=()
-    local max_val=1
-    
-    while IFS='|' read -r label val; do
-        [[ -z "$val" ]] && val=0
-        values+=($val)
-        if [[ "$choice" == "1" ]]; then
-            labels+=("$(date -d "@$label" +%H)")
-        else
-            labels+=("$(echo "$label" | cut -d- -f3)")
-        fi
-        [[ $val -gt $max_val ]] && max_val=$val
-    done < <(sqlite3 -batch "$DB_PATH" "$query" 2>/dev/null)
-    
-    if [[ ${#values[@]} -eq 0 ]]; then
-        printf "    ${T_DIM}No data available. Run 'samnet --init-bandwidth' first.${T_RESET}\n"
-        printf "\n"
-        wait_key
-        return
-    fi
-    
-    # Draw ASCII graph (10 rows high)
-    local graph_height=10
-    local bar_char="█"
-    local empty_char=" "
-    
-    for ((row=graph_height; row>=1; row--)); do
-        local threshold=$((max_val * row / graph_height))
-        printf "    "
-        
-        for val in "${values[@]}"; do
-            if [[ $val -ge $threshold ]]; then
-                printf "${T_CYAN}$bar_char${T_RESET}"
+        get_term_size
+        size=$((TERM_ROWS - 12)); pages=$(( (${#rows[@]} + size - 1) / size )); [[ $pages -lt 1 ]] && pages=1
+        [[ $page -ge $pages ]] && page=$((pages - 1))
+        width=$((TERM_COLS - 50)); [[ $width -gt 60 ]] && width=60
+        frame=$(
+            ui_draw_header_mini "Usage per Peer (page $((page + 1)) of $pages)"
+            wg_is_up || log_warn "WireGuard is not running. These are the last saved numbers."
+            if [[ "$view" == "table" ]]; then
+                printf "    ${T_WHITE}%-32s %8s %8s %8s  %s${T_RESET}\n" "PEER" "USED" "LIMIT" "LEFT" "STATUS"
             else
-                printf "$empty_char"
+                printf "    ${T_WHITE}%-32s %8s${T_RESET}\n" "PEER (most used first)" "USED"
             fi
-        done
-        
-        # Y-axis label
-        if [[ $row -eq $graph_height ]]; then
-            printf "  $(numfmt --to=iec $max_val 2>/dev/null || echo "$max_val")"
-        elif [[ $row -eq 1 ]]; then
-            printf "  0"
-        fi
-        printf "\n"
-    done
-    
-    # X-axis
-    printf "    ${T_DIM}"
-    for label in "${labels[@]}"; do
-        printf "$label"
-    done
-    printf "${T_RESET}\n"
-    
-    printf "\n    ${T_DIM}Legend: Each bar = 1 time period${T_RESET}\n"
-    
-    printf "\n"
-    wait_key
-}
-
-# Historical Usage View
-show_historical_usage() {
-    ui_draw_header_mini "Historical Usage"
-    
-    printf "    ${T_CYAN}${T_BOLD}Per-Peer Historical Data${T_RESET}\n"
-    printf "    ${T_DIM}────────────────────────────────────────────────────────${T_RESET}\n"
-    printf "    ${T_WHITE}%-20s %15s %15s${T_RESET}\n" "PEER" "LAST 24H" "LAST 30D"
-    printf "    ${T_DIM}────────────────────────────────────────────────────────${T_RESET}\n"
-    
-    # Get unique peers
-    local peers=$(sqlite3 -batch "$DB_PATH" "SELECT DISTINCT peer_name FROM bandwidth_total;" 2>/dev/null)
-    
-    if [[ -z "$peers" ]]; then
-        printf "    ${T_DIM}No historical data available.${T_RESET}\n"
-        printf "\n"
-        wait_key
-        return
-    fi
-    
-    while read -r peer; do
-        # Last 24h from hourly
-        local h24=$(sqlite3 -batch "$DB_PATH" "
-            SELECT COALESCE(MAX(rx_bytes + tx_bytes), 0) FROM bandwidth_hourly 
-            WHERE peer_name='$peer' AND timestamp > strftime('%s', 'now') - 86400;" 2>/dev/null)
-        
-        # Last 30d from daily
-        local d30=$(sqlite3 -batch "$DB_PATH" "
-            SELECT COALESCE(SUM(rx_bytes + tx_bytes), 0) FROM bandwidth_daily 
-            WHERE peer_name='$peer' AND date > date('now', '-30 days');" 2>/dev/null)
-        
-        local h24_hr=$(numfmt --to=iec --suffix=B $h24 2>/dev/null || echo "${h24}B")
-        local d30_hr=$(numfmt --to=iec --suffix=B $d30 2>/dev/null || echo "${d30}B")
-        
-        printf "    %-20s %15s %15s\n" "$peer" "$h24_hr" "$d30_hr"
-    done <<< "$peers"
-    
-    printf "\n"
-    wait_key
-}
-
-# Helper: Convert bytes to human readable
-bytes_to_human() {
-    local bytes=$1
-    if [[ $bytes -lt 1024 ]]; then
-        echo "${bytes}B"
-    elif [[ $bytes -lt 1048576 ]]; then
-        echo "$((bytes / 1024))KB"
-    elif [[ $bytes -lt 1073741824 ]]; then
-        echo "$((bytes / 1048576))MB"
-    else
-        echo "$((bytes / 1073741824))GB"
-    fi
-}
-
-# Set Data Limit Wizard
-set_data_limit_wizard() {
-    ui_draw_header_mini "Set Data Limit"
-    
-    # Read peers from database (includes both CLI and Web UI created peers)
-    local peers=$(sqlite3 "$DB_PATH" "SELECT id, name FROM peers ORDER BY name" 2>/dev/null)
-    
-    if [[ -z "$peers" ]]; then
-        log_warn "No peers configured."
-        wait_key
-        return
-    fi
-    
-    printf "    ${T_CYAN}Select peer to set bandwidth limit:${T_RESET}\n\n"
-    
-    local i=1
-    local ids=()
-    local names=()
-    
-    while IFS='|' read -r id name; do
-        # Get current limit from database (data_limit_gb column)
-        local limit=$(sqlite3 "$DB_PATH" "SELECT COALESCE(data_limit_gb, 0) FROM peers WHERE id=$id" 2>/dev/null)
-        local limit_display="No limit"
-        [[ "$limit" != "0" && -n "$limit" ]] && limit_display="${limit}GB"
-        
-        printf "    ${T_GREEN}[%d]${T_RESET} %-20s ${T_DIM}Limit: %s${T_RESET}\n" "$i" "$name" "$limit_display"
-        ids[$i]=$id
-        names[$i]=$name
-        ((i++))
-    done <<< "$peers"
-    
-    printf "\n"
-    local choice=$(ui_prompt "Select peer #")
-    [[ -z "$choice" ]] && return
-    
-    if [[ "$choice" =~ ^[0-9]+$ ]] && [[ $choice -ge 1 ]] && [[ $choice -lt $i ]]; then
-        local peer_id="${ids[$choice]}"
-        local peer_name="${names[$choice]}"
-        
-        printf "\n    ${T_CYAN}Set bandwidth limit for '$peer_name':${T_RESET}\n"
-        printf "    ${T_DIM}Enter limit in GB (e.g., 10 for 10GB, 0 to remove limit)${T_RESET}\n\n"
-        
-        local limit=$(ui_prompt "Limit (GB)")
-        
-        if [[ -z "$limit" ]]; then
-            return
-        fi
-        
-        if ! [[ "$limit" =~ ^[0-9]+$ ]]; then
-            log_error "Invalid limit. Must be a number."
-            wait_key
-            return
-        fi
-        
-        # Store in database for cross-engine sync
-        sqlite3 "$DB_PATH" "UPDATE peers SET data_limit_gb = $limit WHERE id = $peer_id" 2>/dev/null
-        
-        if [[ "$limit" == "0" ]]; then
-            log_success "Limit removed for '$peer_name'."
-        else
-            log_success "Set ${limit}GB limit for '$peer_name'."
-        fi
-    else
-        log_error "Invalid selection."
-    fi
-    
-    wait_key
-}
-
-# List Peers Screen
-# List Peers Screen (Interactive)
-# List Peers Screen (Interactive)
-list_peers_screen() {
-    local offset=0
-    local page_size=10
-    
-    # Ensure DB is converged before listing
-    reconcile_db_with_files &>/dev/null
-    
-    while true; do
-        if [[ ! -f "$DB_PATH" ]]; then
-            log_error "Database not found."
-            wait_key
-            return
-        fi
-
-        # 1. Fetch all peers from unified source
-        local list
-        list=$(scan_peers)
-        
-        # Read into array
-        local all_peers=()
-        if [[ -n "$list" ]]; then
-            while IFS= read -r line; do
-                all_peers+=("$line")
-            done <<< "$list"
-        fi
-        
-        local total_peers=${#all_peers[@]}
-        
-        ui_clear
-        local end_idx=$((offset + page_size))
-        [[ $end_idx -gt $total_peers ]] && end_idx=$total_peers
-        ui_draw_header "Peer List ($((offset + 1))-$end_idx of $total_peers)"
-        
-        # Header
-        printf "  %-4s %-20s %-15s %-15s\n" "ID" "Name" "IP" "Status"
-        echo "  --------------------------------------------------------"
-        
-        local i=$((offset + 1))
-        local peers_map=() # Index -> Name
-        
-        for (( idx=offset; idx<offset+page_size && idx<total_peers; idx++ )); do
-            local line="${all_peers[$idx]}"
-            IFS='|' read -r name ip src status <<< "$line"
-            
-            local status_display="${T_RED}OFFLINE${T_RESET}"
-            
-            if [[ "$status" == "ONLINE ACTIVE" ]]; then
-                 status_display="${T_GREEN}ONLINE${T_RESET}"
-            elif [[ "$status" == "ACTIVE" ]]; then
-                 status_display="${T_WHITE}ONLINE${T_RESET}"
-            elif [[ "$status" == "DISABLED" ]]; then
-                 status_display="${T_RED}OFFLINE${T_RESET}" 
-            elif [[ "$status" == "OFFLINE" ]]; then
-                 status_display="${T_RED}OFFLINE${T_RESET}"
-            elif [[ "$status" == "OVER LIMIT" ]]; then
-                 status_display="${T_RED}OVER LIMIT${T_RESET}"
-            fi
-            
-            # Remove mask for cleaner display if it's /32
-            local short_ip="${ip%%/*}"
-            
-            printf "  ${T_CYAN}[%d]${T_RESET}  %-20s %-15s %b\n" "$i" "$name" "$short_ip" "$status_display"
-            peers_map[$i]="$name"
-            ((i++))
-        done
-        
-        if [[ $total_peers -eq 0 ]]; then
-            echo "  (No peers found)"
-        fi
-        
-        echo ""
-        printf "  [N] Next Page  [P] Previous Page  [Q] Back/Quit\n"
-        echo ""
-        
-        local choice=$(ui_prompt "Select ID or Action")
-        
-        # Actions
-        case "${choice^^}" in
-            Q|B) return ;;
-            N)
-                if (( offset + page_size < total_peers )); then
-                    (( offset += page_size ))
-                else
-                    log_warn "Already at last page."
-                    sleep 1
+            for (( i = page * size; i < ${#rows[@]} && i < (page + 1) * size; i++ )); do
+                IFS='|' read -r name bytes used lim left st <<< "${rows[$i]}"
+                if [[ "$view" == "graph" ]]; then
+                    bar=$(awk -v b="$bytes" -v m="$max" -v w="$width" 'BEGIN { n = m > 0 ? int(b * w / m + 0.5) : 0; if (b > 0 && n < 1) n = 1; while (n-- > 0) printf "█" }')
+                    printf "    %-32.32s %8s ${T_CYAN}%s${T_RESET}\n" "$name" "$used" "$bar"
+                    continue
                 fi
-                continue
-                ;;
-            P)
-                if (( offset - page_size >= 0 )); then
-                    (( offset -= page_size ))
-                else
-                    offset=0
-                fi
-                continue
-                ;;
-        esac
-        
-        # Logic for selection
-        if [[ -n "${peers_map[$choice]}" ]]; then
-            local p_name="${peers_map[$choice]}"
-            local target="$INSTALL_DIR/clients/$p_name.conf"
-            
-            # INNER LOOP: Peer Actions
-            while true; do
-                ui_clear
-                ui_draw_header "Peer: $p_name"
-                
-                echo "  [1] Show QR Code (Mobile)"
-                echo "  [2] Show Details / Keys"
-                echo "  [3] Show Raw Config"
-                echo ""
-                echo "  [B] Back to List"
-                echo ""
-                
-                local sub_choice=$(ui_prompt "Action")
-                case "${sub_choice^^}" in
-                    B) break ;; # Break inner loop, go back to list
-                    1)
-                        # QR Code Logic
-                        ui_clear
-                        ui_draw_header_mini "QR Code: $p_name"
-                        
-                        # Try API first for config
-                        local config_content=""
-                        local peer_id=$(db_query "SELECT id FROM peers WHERE name='$p_name';")
-                        
-                        if [[ -n "$peer_id" ]]; then
-                            log_info "Fetching config from API..."
-                             local api_resp
-                             # Use docker exec helper
-                             api_resp=$(api_call "GET" "/internal/peers/config?id=$peer_id")
-                             if [[ "$api_resp" == *"[Interface]"* ]]; then
-                                 config_content="$api_resp"
-                             else
-                                 log_warn "API request failed or returned invalid config."
-                             fi
-                        fi
-                        
-                        if [[ -z "$config_content" && -f "$target" ]]; then
-                             config_content=$(cat "$target")
-                        fi
-                        
-                        if [[ -n "$config_content" ]]; then
-                             echo "$config_content" | qrencode -t UTF8 | less -R -K -P "Press Q to exit QR view"
-                        else
-                             log_error "Could not retrieve config."
-                             echo "  Debug: Peer ID='$peer_id', File='$target'"
-                             wait_key
-                        fi
-                        ;;
-                    2)
-                        # Details Logic
-                        ui_clear
-                        ui_draw_header_mini "Details: $p_name"
-                        
-                        local db_pub=$(db_query "SELECT public_key FROM peers WHERE name='$p_name';")
-                        local db_ip=$(db_query "SELECT allowed_ips FROM peers WHERE name='$p_name';")
-                        
-                        echo ""
-                        echo "    ${T_BOLD}${T_CYAN}Name:${T_RESET}      $p_name"
-                        echo "    ${T_BOLD}${T_CYAN}Address:${T_RESET}   $db_ip"
-                        echo "    ${T_BOLD}${T_CYAN}Public Key:${T_RESET} $db_pub"
-                        echo ""
-                        
-                        if [[ -f "$target" ]]; then
-                             local priv=$(grep "PrivateKey" "$target" | cut -d= -f2 | tr -d ' ')
-                             echo "    ${T_BOLD}${T_CYAN}Private Key:${T_RESET} ${T_RED}${priv:0:4}***REDACTED***${T_RESET}"
-                        fi
-                        echo ""
-                        wait_key
-                        ;;
-                    3)
-                         # Unified Details Logic (File OR API)
-                         local config_content=""
-                         local peer_id=$(db_query "SELECT id FROM peers WHERE name='$p_name';")
-                        
-                         if [[ -n "$peer_id" ]]; then
-                             local api_resp
-                             api_resp=$(api_call "GET" "/internal/peers/config?id=$peer_id")
-                             if [[ "$api_resp" == *"[Interface]"* ]]; then
-                                 config_content="$api_resp"
-                             fi
-                         fi
-                         
-                         if [[ -z "$config_content" && -f "$target" ]]; then
-                             config_content=$(cat "$target")
-                         fi
-
-                         if [[ -n "$config_content" ]]; then
-                             ui_clear
-                             echo "$config_content" | less -R -K
-                         else
-                             log_error "Config not found (Checked disk and API)."
-                             wait_key
-                         fi
-                         ;;
-                     *) log_error "Invalid Option" ;;
-                esac
+                color="$T_GREEN"
+                case "$st" in "OVER LIMIT"|DISABLED) color="$T_RED" ;; [89][0-9]%) color="$T_YELLOW" ;; esac
+                printf "    %-32.32s %8s %8s %8s  ${color}%s${T_RESET}\n" "$name" "$used" "$lim" "$left" "$st"
             done
-        else
-            log_error "Invalid selection."
-            sleep 1
+            [[ ${#rows[@]} -eq 0 ]] && log_info "No peers yet."
+            printf "\n    ${T_WHITE}Current peers: %s   Deleted peers (last 90 days): %s${T_RESET}\n" "$(fmt_bytes "$active")" "$(fmt_bytes "$deleted")"
+            printf "\n    ${T_DIM}[G] %s  [H] Deleted peers  [N] Next  [P] Previous  [B] Back${T_RESET}" \
+                "$([[ "$view" == "table" ]] && echo Graph || echo Table)"
+        )
+        printf '%s' "$frame"
+
+        key=""; read -rsn1 -t 2 key; rc=$?
+        [[ $rc -ne 0 && $rc -le 128 ]] && return   # end of input; a timeout is above 128
+        if [[ "$key" == $'\x1b' ]]; then
+            rest=""; read -rsn2 -t 0.05 rest
+            case "$rest" in "") return ;; "[A"|"[D") key=p ;; "[B"|"[C") key=n ;; esac
         fi
+        case "$key" in
+            g|G) page=0; if [[ "$view" == "table" ]]; then view="graph"; else view="table"; fi ;;
+            h|H) show_historical_usage_deleted_peers ;;
+            n|N) page=$((page + 1)) ;;
+            p|P) if [[ $page -gt 0 ]]; then page=$((page - 1)); fi ;;
+            b|B|q|Q) return ;;
+        esac
     done
 }
 
-# Core logic for peer removal (non-interactive)
-remove_peer_core() {
-    local target_name="$1"
-    local silent="${2:-false}"
-    
-    # Escape single quotes in name for SQL
-    local safe_name="${target_name//\'/\'\'}"
-    
-    # Check if Web UI is active - if so, DELEGATE TO API for atomic cleanup
-    local web_ui_active=$(db_get_config web_ui_enabled)
-    
-    if [[ "$web_ui_active" == "true" ]]; then
-         # Get peer ID from database
-         local peer_id=$(db_query "SELECT id FROM peers WHERE name='$safe_name';")
-         
-         if [[ -n "$peer_id" ]]; then
-             [[ "$silent" != "true" ]] && log_info "Delegating deletion to API for cross-engine sync..."
-             
-             local api_resp
-             api_resp=$(api_call "DELETE" "/internal/peers/$peer_id")
-             local api_status=$?
-             
-             if [[ $api_status -eq 0 ]]; then
-                 sleep 0.5
-                 local remaining=$(db_query "SELECT COUNT(*) FROM peers WHERE name='$safe_name';")
-                 if [[ -z "$remaining" || "$remaining" -eq 0 ]]; then
-                     [[ "$silent" != "true" ]] && log_success "Peer '$target_name' removed via API."
-                     return 0
-                 fi
-                 log_warn "API reported success but peer '$target_name' still in DB. Falling back to local removal..."
-             else
-                 log_warn "API deletion failed: $api_resp. Falling back to local removal..."
-             fi
-         fi
-         # Fallback
-         web_ui_active="fallback"
-    fi
-    
-    # Local cleanup (standalone mode OR fallback)
-    local client_dir="$INSTALL_DIR/clients"
-    
-    # 1. Get pubkey for Live WG removal
-    local pub=""
-    if [[ -f "$DB_PATH" ]]; then
-        pub=$(db_query "SELECT public_key FROM peers WHERE name='$safe_name';")
-    fi
-    if [[ -z "$pub" && -f "$client_dir/${target_name}.conf" ]]; then
-        local priv=$(grep "PrivateKey" "$client_dir/${target_name}.conf" 2>/dev/null | cut -d= -f2 | tr -d ' ')
-        [[ -n "$priv" ]] && pub=$(echo "$priv" | wg pubkey 2>/dev/null)
-    fi
-    
-    # 2. Kill from live WireGuard
-    if [[ -n "$pub" ]]; then
-        wg set wg0 peer "$pub" remove 2>/dev/null
-    fi
-    
-    # 3. Delete from DB
-    if [[ -f "$DB_PATH" ]]; then
-        db_exec "DELETE FROM peers WHERE name='$safe_name';"
-        if [[ -n "$pub" ]]; then
-            db_exec "DELETE FROM peers WHERE public_key='$pub';"
-        fi
-    fi
-    
-    # 4. Delete files
-    rm -f "$client_dir/${target_name}.conf" 2>/dev/null
-    rm -f "$client_dir/${target_name}.conf.expiry" 2>/dev/null
-    rm -f "$client_dir/${target_name}.conf.limit" 2>/dev/null
-    
-    # 5. Cleanup wg0.conf
-    if [[ -f /etc/wireguard/wg0.conf ]]; then
-         local tmp_conf=$(mktemp)
-         local in_peer=0
-         local skip=0
-         while IFS= read -r line; do
-             if [[ "$line" == "[Peer]" ]]; then
-                 in_peer=1
-                 skip=0
-             fi
-             if [[ "$in_peer" -eq 1 ]]; then
-                 if [[ "$line" == "# $target_name"* ]] || [[ -n "$pub" && "$line" == "PublicKey = $pub"* ]]; then
-                     skip=1
-                 fi
-             fi
-             if [[ "$skip" -eq 1 ]]; then
-                 if [[ -z "$line" ]] || [[ "$line" == "["* && "$line" != "[Peer]" ]]; then
-                     skip=0
-                     [[ -n "$line" ]] && echo "$line" >> "$tmp_conf"
-                 fi
-                 continue
-             fi
-             echo "$line" >> "$tmp_conf"
-         done < /etc/wireguard/wg0.conf
-         mv "$tmp_conf" /etc/wireguard/wg0.conf
-         chmod 600 /etc/wireguard/wg0.conf
-    fi
-    
-    [[ "$silent" != "true" ]] && log_success "Peer '$target_name' removed successfully."
+# Usage of deleted peers. check_limits drops entries after 90 days.
+show_historical_usage_deleted_peers() {
+    local page=0 rows=() row size pages i name rx tx at input
+    while true; do
+        rows=(); while IFS= read -r row; do [[ -n "$row" ]] && rows+=("$row"); done < <(
+            db_query "SELECT peer_name, COALESCE(rx_bytes,0), COALESCE(tx_bytes,0), datetime(deleted_at,'localtime') FROM historical_usage ORDER BY deleted_at DESC, id DESC;" |
+            awk -F'|' "$AWK_SIZE"' { print $1 "|" size($2) "|" size($3) "|" $4 }')
+        get_term_size
+        size=$((TERM_ROWS - 11)); pages=$(( (${#rows[@]} + size - 1) / size )); [[ $pages -lt 1 ]] && pages=1
+        [[ $page -ge $pages ]] && page=$((pages - 1))
+        ui_draw_header_mini "Usage of Deleted Peers (page $((page + 1)) of $pages)"
+        printf "    ${T_DIM}Kept for 90 days. Sent and received as seen by the client.${T_RESET}\n"
+        printf "    ${T_WHITE}%-32s %10s %10s  %s${T_RESET}\n" "PEER" "SENT" "RECEIVED" "DELETED"
+        for (( i = page * size; i < ${#rows[@]} && i < (page + 1) * size; i++ )); do
+            IFS='|' read -r name rx tx at <<< "${rows[$i]}"
+            printf "    %-32s %10s %10s  %s\n" "$name" "$rx" "$tx" "$at"
+        done
+        [[ ${#rows[@]} -eq 0 ]] && log_info "No deleted peers."
+        printf "\n    ${T_DIM}[N] Next  [P] Previous  [C] Clear list  [B] Back${T_RESET}\n"
+        input=$(ui_prompt "Action")
+        case "${input,,}" in
+            ""|b|q) return ;;
+            n) page=$((page + 1)) ;;
+            p) if [[ $page -gt 0 ]]; then page=$((page - 1)); fi ;;
+            c)
+                if ui_confirm "Delete the usage records of all deleted peers?"; then
+                    if db_exec "DELETE FROM historical_usage;"; then log_success "List cleared."; else log_error "The database is busy. Nothing was cleared."; fi
+                    sleep 1
+                fi ;;
+        esac
+    done
 }
 
-# Check for expired peers and remove them
+# Data limit: set, remove, or start counting from zero again
+# Uses the variables of data_limit_screen.
+draw_data_limit() {
+    ui_draw_header_mini "Data Limit: $name"
+    printf "    Used: %s   Limit: %s   Status: %s\n" "$used" "$lim" "$st"
+    printf "    ${T_DIM}The limit counts sent and received data, in total or per month.${T_RESET}\n\n"
+    menu_option "1" "Set limit" ""
+    menu_option "2" "Remove limit" ""
+    menu_option "3" "Reset usage to zero" "A new month does this by itself for monthly limits"
+    printf "\n"
+    menu_option "B" "Back" ""
+    ui_menu_footer
+}
+
+# data_limit_screen NAME
+data_limit_screen() {
+    local name="$1" bytes used lim left st text gb before after
+    IFS='|' read -r _ bytes used lim left st < <(usage_table | awk -F'|' -v n="$name" '$1 == n')
+    ui_menu draw_data_limit -
+    [[ "$KEY" == [123] ]] || return
+    before=$(db_query "SELECT COALESCE(disabled,0) FROM peers WHERE name='$(sanitize_input "$name")';")
+    case "$KEY" in
+        1)
+            gb=$(ui_prompt "Limit in GB (1-999999)")
+            [[ -z "$gb" ]] && return
+            if ! [[ "$gb" =~ ^[0-9]{1,6}$ ]] || (( 10#$gb < 1 )); then
+                log_error "Enter a whole number from 1 to 999999. Nothing was changed."; wait_key; return
+            fi
+            text=$(ui_prompt "Count [t] in total or [m] per month, from the 1st (Enter = no change)")
+            case "${text,,}" in t|total) text=total ;; m|month|monthly) text=monthly ;; "") ;;
+                *) log_error "Answer t or m. Nothing was changed."; wait_key; return ;; esac
+            if ! peer_set_limit "$name" "$gb" "$text"; then log_error "Limit was not saved: $PEER_ERR"; wait_key; return; fi
+            log_success "Limit for '$name' is now $((10#$gb))GB."
+            (( ${bytes:-0} >= 10#$gb * 1073741824 )) && check_limits ;;
+        2)
+            if ! peer_set_limit "$name" 0; then log_error "Limit was not removed: $PEER_ERR"; wait_key; return; fi
+            log_success "'$name' has no limit now." ;;
+        3)
+            ui_confirm "Set the usage of '$name' ($used) to zero?" || return
+            if ! peer_usage_reset "$name"; then log_error "Usage was not reset: $PEER_ERR"; wait_key; return; fi
+            log_success "Usage of '$name' starts from zero." ;;
+    esac
+    after=$(db_query "SELECT COALESCE(disabled,0) FROM peers WHERE name='$(sanitize_input "$name")';")
+    if [[ "$before" == "1" && "$after" == "0" ]]; then
+        log_success "'$name' was blocked by its limit and can connect again."
+    elif [[ "$before" == "1" ]]; then
+        log_info "'$name' is still disabled. Use Enable/Disable to turn it on."
+    fi
+    wait_key
+}
+
+set_data_limit_wizard() {
+    PAGER_PAGE=0
+    while true; do
+        usage_collect
+        local name bytes used lim left st text
+        ROW_NAME=() ROW_TEXT=()
+        while IFS='|' read -r name bytes used lim left st; do
+            [[ -n "$name" ]] || continue
+            printf -v text '%10s %10s  %s' "$used" "$lim" "$st"
+            ROW_NAME+=("$name"); ROW_TEXT+=("$text")
+        done < <(usage_table)
+        peer_pager one "Data Limits" "$(printf '%10s %10s  %s' USED LIMIT STATUS)" || return
+        data_limit_screen "${PICKED[0]}"
+    done
+}
+
+# Peer list with a page per peer
+list_peers_screen() {
+    reconcile_db_with_files &>/dev/null
+    PAGER_PAGE=0
+    while true; do
+        load_peer_rows
+        peer_pager one "Peers" "$(printf '%-16s %s' IP STATUS)" || return
+        peer_actions_screen "${PICKED[0]}"
+    done
+}
+
+# Uses $name of peer_actions_screen.
+draw_peer_actions() {
+    local n id pub ip rx tx limit expires created reason disabled hs st period routes color
+    n=$(sanitize_input "$name")
+    ui_draw_header_mini "Peer: $name"
+    IFS='|' read -r id pub ip rx tx limit expires created disabled reason period routes < <(db_query "SELECT id, public_key, allowed_ips, COALESCE(total_rx_bytes,0), COALESCE(total_tx_bytes,0), COALESCE(data_limit_gb,0), CASE WHEN typeof(expires_at)='integer' THEN expires_at ELSE '' END, datetime(created_at,'localtime'), COALESCE(disabled,0), COALESCE(disabled_reason,''), COALESCE(limit_period,''), COALESCE(client_routes,'') FROM peers WHERE name='$n';")
+    if [[ -z "$id" ]]; then
+        log_warn "'$name' is not in the database (only a client file exists, or it was just deleted)."
+    else
+        hs=$(wg show wg0 latest-handshakes 2>/dev/null | awk -v k="$pub" '$1 == k { print $2 }')
+        color="$T_GREEN"; st="Enabled"
+        if [[ "$disabled" == "1" ]]; then
+            color="$T_YELLOW"; st="Disabled"
+            [[ "$reason" == "limit" ]] && { color="$T_RED"; st="Disabled (data limit reached)"; }
+        elif [[ $(( $(date +%s) - ${hs:-0} )) -lt 180 ]]; then st="Enabled, online now"; fi
+        if [[ "${hs:-0}" -gt 0 ]]; then hs=$(date -d "@$hs" '+%Y-%m-%d %H:%M %Z'); else hs="none since WireGuard started"; fi
+        printf "    ${T_CYAN}%-16s${T_RESET} %s\n" "Status:" "$color● $st$T_RESET" "IP address:" "${ip%%/*}" "Public key:" "$pub" "Last handshake:" "$hs" \
+            "Used:" "$(fmt_bytes $((rx + tx))) (sent $(fmt_bytes "$rx"), received $(fmt_bytes "$tx"))"
+        if [[ "$limit" -gt 0 ]]; then
+            st=$(( (rx + tx) * 100 / (limit * 1073741824) ))
+            printf "    ${T_CYAN}%-16s${T_RESET} %s  %s\n" "Data limit:" "${limit}GB$([[ "$period" == monthly ]] && echo " per month")" "$(ui_bar "$st" 20) $st%"
+        else printf "    ${T_CYAN}%-16s${T_RESET} %s\n" "Data limit:" "none"; fi
+        printf "    ${T_CYAN}%-16s${T_RESET} %s\n" "VPN traffic:" "$([[ -n "$routes" ]] && client_routes "$routes" || echo "everything")" \
+            "Expires:" "$([[ -n "$expires" ]] && date -d "@$expires" '+%Y-%m-%d %H:%M %Z' || echo never)" "Created:" "$created"
+    fi
+    printf "\n"
+    menu_option "1" "Show QR code" "Scan it with the WireGuard app"
+    menu_option "2" "Show config" "Contains the private key"
+    menu_option "3" "Change expiry" ""
+    menu_option "4" "VPN traffic" "Everything, or only some networks"
+    menu_option "5" "Data limit" ""
+    menu_option "6" "$([[ "$disabled" == "1" ]] && echo Enable || echo Disable)" ""
+    menu_option "7" "Rename" ""
+    menu_option "8" "Rotate keys" "For a lost or stolen device"
+    menu_option "9" "Delete" ""
+    printf "\n"
+    menu_option "B" "Back" ""
+    ui_menu_footer
+}
+
+peer_actions_screen() {
+    local name="$1"
+    while true; do
+        ui_menu draw_peer_actions
+        case "$KEY" in
+            1) peer_show_qr "$name" ;;
+            2) peer_show_config "$name" ;;
+            3) peer_expiry_wizard "$name" ;;
+            4) peer_routes_wizard "$name" ;;
+            5) usage_collect; data_limit_screen "$name" ;;
+            6) toggle_peer_status_wizard "$name" ;;
+            7) rename_peer_wizard "$name"; name="${PICKED_NAME:-$name}" ;;
+            8) rotate_peer_keys_wizard "$name" ;;
+            9) delete_peers_confirmed "$name"; peer_exists "$name" || return ;;
+            b|B|q|Q|$'\x1b') unset "UI_MARK[draw_peer_actions]"; return ;;
+        esac
+    done
+}
+
+peer_expiry_wizard() {
+    local v at
+    printf "\n    ${T_DIM}The peer is deleted when it expires. Examples: 30 (days from now), 2027-05-31, 0 (never)${T_RESET}\n\n"
+    v=$(ui_prompt "Expires")
+    [[ -n "$v" ]] || return
+    if [[ "$v" =~ ^[0-9]{1,4}$ ]]; then at=$(cli_expiry "$v")
+    elif [[ "$v" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && at=$(date -d "$v 23:59:59" +%s 2>/dev/null); then :
+    else log_error "Enter a number of days or a date like 2027-05-31. Nothing was changed."; wait_key; return; fi
+    if peer_set_expiry "$1" "$at"; then log_success "Saved."; else log_error "Not changed: $PEER_ERR"; fi
+    wait_key
+}
+
+peer_routes_wizard() {
+    local v routes
+    printf "\n    ${T_DIM}What this device sends through the VPN:${T_RESET}\n"
+    printf "      %-22s %s\n" all "everything (default)" vpn "only traffic to the VPN network, normal internet stays direct" \
+        "vpn,192.168.1.0/24" "the VPN and the networks you name"
+    printf "\n"
+    v=$(ui_prompt "Networks (Enter = no change)")
+    [[ -n "$v" ]] || return
+    routes="$v"; [[ "${v,,}" != all ]] || routes=""
+    if peer_set_routes "$1" "$routes"; then
+        log_success "Saved. The device needs the new config: scan the QR code again."
+    else
+        log_error "Not changed: $PEER_ERR"
+    fi
+    wait_key
+}
+
+# Remove expired peers. Runs from cron, so it also works without the API.
 check_expiry() {
-    [[ ! -f "$DB_PATH" ]] && return
-    local now=$(date +%s)
-    # Query expired peers
-    local expired=$(db_query "SELECT name FROM peers WHERE expires_at IS NOT NULL AND expires_at < $now;" 2>/dev/null)
-    
-    for peer in $expired; do
-        [[ -z "$peer" ]] && continue
-        log_info "Peer '$peer' has expired. Auto-removing..."
-        remove_peer_core "$peer" "true"
-    done
+    [[ -f "$DB_PATH" ]] || return 0
+    local peer
+    while IFS= read -r peer; do
+        [[ -n "$peer" ]] || continue
+        remove_peer_core "$peer" "true" && log_info "Peer '$peer' has expired and was removed."
+    done < <(db_query "SELECT name FROM peers WHERE typeof(expires_at)='integer' AND expires_at > 0 AND expires_at <= $(date +%s);")
 }
 
-# Check for data limits and disable peers if exceeded
+# Disable peers that used up their data limit.
 check_limits() {
-    [[ ! -f "$DB_PATH" ]] && return
-    
-    # 1. Get peers with limits (limit > 0)
-    # Output: name|public_key|limit_gb|total_stored_bytes
-    local query="SELECT name, public_key, data_limit_gb, (total_rx_bytes + total_tx_bytes) FROM peers WHERE data_limit_gb > 0 AND disabled = 0;"
-    
-    # We need to map public_key -> live_bytes using wg show
-    declare -A live_usage
-    if command -v wg &>/dev/null && ip link show wg0 &>/dev/null; then
-        while read -r pub rx tx; do
-            [[ -z "$pub" ]] && continue
-            live_usage["$pub"]=$((rx + tx))
-        done < <(wg show wg0 transfer)
-    fi
-    
-    while IFS='|' read -r name pub limit_gb stored_bytes; do
-        [[ -z "$name" ]] && continue
-        
-        local current_live=${live_usage["$pub"]:-0}
-        local total_usage=$((stored_bytes + current_live))
-        local limit_bytes=$((limit_gb * 1024 * 1024 * 1024))
-        
-        if [[ $total_usage -gt $limit_bytes ]]; then
-            log_warn "Peer '$name' exceeded data limit (${limit_gb}GB). Disabling..."
-            
-            # 1. Accumulate current stats into total before disabling
-            if [[ "$current_live" -gt 0 ]]; then
-                local rx=0 tx=0
-                if [[ -n "$pub" ]]; then
-                     read -r rx tx <<< $(wg show wg0 transfer | grep "$pub" | awk '{print $2, $3}')
-                fi
-                [[ -z "$rx" ]] && rx=0
-                [[ -z "$tx" ]] && tx=0
-                db_exec "UPDATE peers SET total_rx_bytes = total_rx_bytes + $rx, total_tx_bytes = total_tx_bytes + $tx, rx_bytes = 0, tx_bytes = 0 WHERE name='$name';"
-            fi
-
-            # 2. Kill from live WireGuard
-            if command -v wg &>/dev/null; then
-                wg set wg0 peer "$pub" remove 2>/dev/null
-            fi
-            
-            # 3. Mark as disabled in DB and create marker file
-            db_exec "UPDATE peers SET disabled=1 WHERE name='$name';"
-            touch "$INSTALL_DIR/clients/${name}.conf.disabled"
-            
-            log_success "Peer '$name' disabled due to data limit."
-        fi
-    done < <(sqlite3 "$DB_PATH" "$query")
-
-    # Clean up historical usage older than 90 days
+    [[ -f "$DB_PATH" ]] || return 0
+    local peer
+    usage_collect
+    with_lock _start_months
+    while IFS= read -r peer; do
+        [[ -n "$peer" ]] || continue
+        peer_set_enabled "$peer" 0 limit && log_warn "Peer '$peer' used up its data limit and was disabled."
+    done < <(db_query "SELECT name FROM peers WHERE COALESCE(disabled,0)=0 AND data_limit_gb > 0 AND COALESCE(total_rx_bytes,0)+COALESCE(total_tx_bytes,0) >= data_limit_gb*1073741824;")
     db_exec "DELETE FROM historical_usage WHERE deleted_at < date('now', '-90 days');"
 }
 
-# Remove Peer Wizard (reads from config files, not live WG)
-# Batch Delete Wizard (Regex)
+# Delete every peer whose name matches a regular expression
 remove_peers_regex_wizard() {
-    ui_draw_header_mini "Batch Delete (Regex)"
-    
-    log_info "Enter a regex to match peer names."
-    log_info "Examples: 'test-*', '^temp_', 'user[0-9]+'"
-    echo ""
-    
-    local regex=$(ui_prompt "Regex Pattern")
+    ui_draw_header_mini "Delete by Name Pattern"
+    printf "    The pattern is a regular expression, not a wildcard.\n"
+    printf "    It matches anywhere in the name unless you use ^ (start) and \$ (end).\n\n"
+    printf "      %-18s %s\n" '^test-' 'names that start with "test-"' '-old$' 'names that end with "-old"' \
+        '^user-[0-9]+$' 'user-1, user-25, ... but not user-x' 'guest' 'names with "guest" anywhere'
+    printf "\n    ${T_DIM}\"*\" repeats the character before it: use \".*\" for \"anything\".${T_RESET}\n\n"
+
+    local regex rc n matches=()
+    regex=$(ui_prompt "Pattern")
     [[ -z "$regex" ]] && return
-    
-    # 1. Identify matches
-    local matches=()
-    while IFS='|' read -r n ip src s; do
-        if [[ "$n" =~ $regex ]]; then
-            matches+=("$n")
-        fi
+    [[ "" =~ $regex ]]; rc=$?
+    if [[ $rc -eq 2 ]]; then
+        log_error "'$regex' is not a valid regular expression. Nothing was deleted."; wait_key; return
+    fi
+    while IFS='|' read -r n _; do
+        [[ -n "$n" && "$n" =~ $regex ]] && matches+=("$n")
     done < <(scan_peers)
-    
     if [[ ${#matches[@]} -eq 0 ]]; then
-        log_warn "No peers matched pattern '$regex'."
-        wait_key
-        return
+        log_warn "No peer name matches '$regex'."; wait_key; return
     fi
-    
-    # 2. Confirm List
-    echo ""
-    echo "  ${T_BOLD}Matching Peers:${T_RESET}"
-    local count=0
-    for n in "${matches[@]}"; do
-        echo "    - $n"
-        ((count++))
-        if [[ $count -ge 15 ]]; then
-            echo "    ... and $(( ${#matches[@]} - count )) more."
-            break
-        fi
-    done
-    echo ""
-    
-    if ui_confirm "Delete these ${#matches[@]} peers PERMANENTLY?"; then
-         # Double confirm for large batches
-         if [[ ${#matches[@]} -gt 5 ]]; then
-             if ! ui_confirm "Are you absolutely sure?"; then return; fi
-         fi
-         
-         ui_clear
-         echo "  Deleting..."
-         for n in "${matches[@]}"; do
-             printf "    %-20s ... " "$n"
-             if remove_peer_core "$n" "true"; then
-                 echo "${T_GREEN}OK${T_RESET}"
-             else
-                 echo "${T_RED}FAIL${T_RESET}"
-             fi
-         done
-         log_success "Batch operation complete."
-         wait_key
-    fi
+    delete_peers_confirmed "${matches[@]}"
 }
 
 # Remove Peer Main Menu
 remove_peer_wizard() {
+    local choice
     while true; do
         ui_draw_header_mini "Remove Peer"
-        
-        echo "  [1] Select from List"
-        echo "  [2] Batch Delete (Regex)"
-        echo "  [B] Back"
-        echo ""
-        
-        local choice=$(ui_prompt "Option")
-        case "${choice^^}" in
+        printf "    [1] Select from list\n    [2] Delete by name pattern (regular expression)\n    [B] Back\n\n"
+        choice=$(ui_prompt "Option")
+        case "${choice,,}" in
             1) remove_peer_selector_wizard ;;
             2) remove_peers_regex_wizard ;;
-            B) return ;;
-            *) log_error "Invalid option" ;;
+            ""|b|q) return ;;
+            *) log_error "Choose 1, 2 or B."; sleep 1 ;;
         esac
     done
 }
 
-# Remove Peer Selector (Classic)
+# Remove one peer chosen from the list
 remove_peer_selector_wizard() {
-    ui_draw_header_mini "Remove/Select"
-    
-    # Ensure DB is synced before listing (Fixes ghost peers/state mismatch)
-    reconcile_db_with_files &>/dev/null
-    
-    # ─── DISCOVERY ENGINE ───
-    local names=()
-    local sources=()
-    local ips=()
-    local client_dir="$INSTALL_DIR/clients"
-    
-    # Priority 1: Unified Scan (DB + Files)
-    while IFS='|' read -r n ip src s; do
-        [[ -n "$n" ]] && names+=("$n")
-        sources+=("$src")
-        ips+=("$ip")
-    done < <(scan_peers)
-
-    if [[ ${#names[@]} -eq 0 ]]; then
-        log_warn "No peers found to remove."
-        wait_key
-        return
-    fi
-    
-    printf "    ${T_CYAN}Select peer to remove:${T_RESET}\n\n"
-    
-    local i=1
-    local valid_indices=()
-    local removable_names=()
-    
-    for idx in "${!names[@]}"; do
-        local n="${names[$idx]}"
-        local src="${sources[$idx]}"
-        local ip="${ips[$idx]}"
-        
-        printf "    ${T_GREEN}[%d]${T_RESET} %-25s ${T_DIM}%s${T_RESET}  (%s)\n" "$i" "$n" "$ip" "$src"
-        removable_names[$i]="$n"
-        valid_indices+=("$i")
-        ((i++))
-    done
-    
-    local choice=$(ui_prompt "Select # to remove (Enter to cancel)")
-    
-    if [[ -z "$choice" ]]; then return; fi
-
-    if [[ " ${valid_indices[*]} " =~ " ${choice} " ]]; then
-        local target_name="${removable_names[$choice]}"
-        if ui_confirm "Are you sure you want to remove peer '$target_name'?"; then
-             remove_peer_core "$target_name"
-        fi
-    fi
-    wait_key
+    PAGER_PAGE=0
+    load_peer_rows
+    peer_pager one "Remove Peer" "$(printf '%-16s %s' IP STATUS)" || return
+    delete_peers_confirmed "${PICKED[0]}"
 }
 
-# Show QR Code Wizard (Redirects to interactive list)
 show_qr_wizard() {
-    list_peers_screen
+    reconcile_db_with_files &>/dev/null
+    PAGER_PAGE=0
+    while true; do
+        load_peer_rows
+        peer_pager one "Show QR Code" "$(printf '%-16s %s' IP STATUS)" || return
+        peer_show_qr "${PICKED[0]}"
+    done
 }
 
 
 # Security Screen
+draw_security() {
+    ui_draw_header_mini "Security & Access"
+
+    menu_option "1" "Firewall Ports" "Open or close ports, change mode"
+    menu_option "2" "Firewall Status" "Active nftables rules"
+    menu_option "3" "Audit Log" "Who changed what"
+    printf "\n"
+    menu_option "B" "Back" ""
+    ui_menu_footer
+}
+
 screen_security() {
     while true; do
-        ui_draw_header_mini "Security & Access"
-        
-        menu_option "1" "Firewall Ports" "Manage open ports (add/remove)"
-        menu_option "2" "Firewall Status" "View all nftables rules"
-        menu_option "3" "Regenerate Server Keys" "New WireGuard keypair"
-        menu_option "4" "View Logs" "System and API logs"
-        printf "\n"
-        menu_option "B" "Back" ""
-        
-        ui_draw_footer "[1-4] Select  [B] Back"
-        printf "\n${T_CYAN}❯${T_RESET} "
-        
-        local key=$(read_key)
-        case "$key" in
+        ui_menu draw_security
+        case "$KEY" in
             1) screen_firewall_ports ;;
             2) show_firewall_status ;;
-            3) log_warn "Not implemented yet"; wait_key ;;
-            4) show_logs_screen ;;
+            3) view_audit ;;
+            q|Q) cleanup_exit 0 ;;
             b|B|$'\x1b') return ;;
         esac
     done
@@ -6472,1041 +4752,467 @@ screen_security() {
 
 # ─── Firewall Port Management Screen ─────────────────────────────────────────
 
-screen_firewall_ports() {
-    while true; do
-        ui_draw_header_mini "Firewall Port Manager"
-        
-        local firewall_mode=$(db_get_config "firewall_mode")
-        # Smart default: if UFW is active, default to external mode
-        if [[ -z "$firewall_mode" ]]; then
-            if ufw status 2>/dev/null | grep -q "Status: active"; then
-                firewall_mode="external"
-            else
-                firewall_mode="samnet"
-            fi
-        fi
-        
-        local vpn_port=$(db_get_config "listen_port")
-        vpn_port="${vpn_port:-51820}"
-        
-        # Mode indicator
-        case "$firewall_mode" in
-            samnet)
-                printf "  ${T_GREEN}●${T_RESET} Mode: ${T_BOLD}SamNet Managed${T_RESET}\n"
-                printf "  ${T_DIM}Open ports are controlled by this TUI.${T_RESET}\n\n"
-                ;;
-            external)
-                printf "  ${T_YELLOW}●${T_RESET} Mode: ${T_BOLD}External Firewall${T_RESET}\n"
-                printf "  ${T_DIM}Ports managed by external firewall. Showing best-effort status.${T_RESET}\n\n"
-                ;;
-            none)
-                printf "  ${T_RED}●${T_RESET} Mode: ${T_BOLD}No Firewall${T_RESET}\n"
-                printf "  ${T_DIM}All ports are open. Use with caution!${T_RESET}\n\n"
-                ;;
-        esac
-        
-        # List open ports (Unified View)
-        printf "  ${T_BOLD}Open Ports:${T_RESET}\n"
-        printf "  ${T_DIM}────────────────────────────────────────────${T_RESET}\n"
-        
-        # Branch based on mode for listing
-        if [[ "$firewall_mode" == "samnet" ]]; then
-            # SamNet Managed: Clean table view
+draw_firewall_ports() {
+    ui_draw_header_mini "Firewall Port Manager"
+    case "$firewall_mode" in
+        samnet)
+            printf "    ${T_GREEN}●${T_RESET} Mode: ${T_BOLD}SamNet Managed${T_RESET}\n"
+            printf "    ${T_DIM}Everything that is not in this list is closed.${T_RESET}\n\n"
             if nft list table inet samnet-ports &>/dev/null; then
-                local port_num=1
-                nft list chain inet samnet-ports input 2>/dev/null | grep -E "(tcp|udp) dport" | while read line; do
-                    local proto=$(echo "$line" | grep -oP '(tcp|udp)')
-                    local port=$(echo "$line" | grep -oP 'dport \K[0-9]+')
-                    local comment=$(echo "$line" | grep -oP 'comment "\K[^"]+' || echo "")
-                    
-                    local status="${T_GREEN}[OPEN]${T_RESET}"
-                    local locked=""
-                    
-                    # Mark VPN port as locked
-                    if [[ "$port" == "$vpn_port" && "$proto" == "udp" ]]; then
-                        status="${T_CYAN}[VPN]${T_RESET}"
-                        locked=" ${T_DIM}(locked)${T_RESET}"
-                    fi
-                    
-                    printf "  ${T_CYAN}%2d.${T_RESET} %-6s %-5s %-20s %s%s\n" \
-                        "$port_num" "$port" "$proto" "${comment:-user-defined}" "$status" "$locked"
-                    ((port_num++))
-                done
+                fw_open_ports | awk -F'|' -v c="$T_CYAN" -v d="$T_DIM" -v r="$T_RESET" '
+                    { lock = ($3 ~ /^(wireguard-vpn|sshd-port|web-ui)$/) ? d "always open" r : ""
+                      printf "    %s%2d.%s %-13s %-5s %-24s %s\n", c, NR, r, $1, $2, $3, lock }'
             else
-                printf "  ${T_DIM}No ports table found. Run install/repair.${T_RESET}\n"
+                log_warn "The port rules are not loaded, so all ports are open. Choose [L] to load them." 2>&1
             fi
-        
-        elif [[ "$firewall_mode" == "external" ]]; then
-            # External: Try to show UFW or basic info
-            if command -v ufw &>/dev/null && ufw status | grep -q "Status: active"; then
-                ufw status numbered 2>/dev/null | head -n 10 | awk '{print "  " $0}'
-                echo "  ..."
-            else
-                printf "  ${T_DIM}Cannot list external rules. Check your firewall tool.${T_RESET}\n"
-            fi
-            
-        else
-            # None
-            printf "  ${T_RED}FIREWALL DISABLED - ALL PORTS OPEN${T_RESET}\n"
-        fi
-        
-        printf "\n"
-        menu_option "V" "View Rules" "Show all active firewall rules"
-        
-        # Only show edit options if SamNet managed
-        if [[ "$firewall_mode" == "samnet" ]]; then
+            printf "\n    ${T_DIM}Ports that Docker containers publish do not pass this list.${T_RESET}\n\n"
             menu_option "A" "Add Port" "Open a new port"
             menu_option "R" "Remove Port" "Close a port"
             menu_option "P" "Presets" "Quick port templates"
-            ui_draw_footer "[V]iew  [A]dd  [R]emove  [P]resets  [M]ode  [B]ack"
-        else
-            printf "  ${T_DIM}(Editing disabled in $firewall_mode mode)${T_RESET}\n"
-            ui_draw_footer "[V]iew Rules  [M]ode  [B]ack"
-        fi
-        
-        menu_option "M" "Change Mode" "Switch firewall mode"
-        menu_option "B" "Back" ""
-        
-        printf "\n${T_CYAN}❯${T_RESET} "
-        
-        local key=$(read_key)
-        case "$key" in
+            menu_option "L" "Reload" "Load the rules again"
+            ;;
+        external)
+            printf "    ${T_YELLOW}●${T_RESET} Mode: ${T_BOLD}External Firewall${T_RESET} ${T_DIM}(%s)${T_RESET}\n" "$(fw_detect_external | grep . || echo "none found")"
+            printf "    ${T_DIM}Open and close ports with that firewall. SamNet only does the VPN routing.${T_RESET}\n\n"
+            if ufw status 2>/dev/null | grep -q "^Status: active"; then ufw status | sed 's/^/    /'; printf "\n"
+            elif firewall-cmd --state &>/dev/null; then firewall-cmd --list-all | sed 's/^/    /'; printf "\n"; fi
+            ;;
+        none)
+            printf "    ${T_RED}●${T_RESET} Mode: ${T_BOLD}No Firewall${T_RESET}\n"
+            printf "    ${T_DIM}SamNet blocks nothing. Every program on this server can be reached.${T_RESET}\n\n"
+            ;;
+    esac
+
+    menu_option "V" "View Rules" "Open ports and listening programs"
+    menu_option "M" "Change Mode" "Switch firewall mode"
+    menu_option "B" "Back" ""
+    ui_menu_footer
+}
+
+screen_firewall_ports() {
+    local firewall_mode
+    while true; do
+        firewall_mode=$(get_firewall_mode)
+        ui_menu draw_firewall_ports
+        case "$KEY" in
             v|V) show_firewall_rules_table ;;
             m|M) run_firewall_mode_wizard ;;
             b|B|$'\x1b') return ;;
-            # Only allow edits in samnet mode
             a|A) [[ "$firewall_mode" == "samnet" ]] && firewall_add_port_wizard ;;
             r|R) [[ "$firewall_mode" == "samnet" ]] && firewall_remove_port_wizard ;;
             p|P) [[ "$firewall_mode" == "samnet" ]] && firewall_presets_menu ;;
+            l|L) [[ "$firewall_mode" == "samnet" ]] && { printf "\n"; apply_firewall; wait_key; } ;;
         esac
     done
 }
 
+# PORT|PROTO|NAME for every port rule in the loaded table.
+fw_open_ports() {
+    nft list chain inet samnet-ports input 2>/dev/null |
+        sed -nE '/sport 67|udp dport 546 /d; s/^.*(tcp|udp) dport (\{[^}]*\}|[^ ]+)(.*) accept( comment "([^"]*)")?.*$/\2|\1|\5/p' |
+        sed 's/|user: /|/; s/|$/|own rule/'
+}
+
 firewall_add_port_wizard() {
+    local port proto label
     ui_draw_header_mini "Add Firewall Port"
-    
-    printf "  Enter port details:\n\n"
-    
-    # Port number
-    printf "  Port number (1-65535): "
-    ui_show_cursor
-    stty echo
-    read -r port_input
-    stty -echo
-    ui_hide_cursor
-    
-    if ! [[ "$port_input" =~ ^[0-9]+$ ]] || [[ "$port_input" -lt 1 ]] || [[ "$port_input" -gt 65535 ]]; then
-        log_error "Invalid port number"
-        wait_key
-        return
-    fi
-    
-    # Protocol
-    printf "  Protocol [tcp/udp] (default: tcp): "
-    ui_show_cursor
-    stty echo
-    read -r proto_input
-    stty -echo
-    ui_hide_cursor
-    proto_input="${proto_input:-tcp}"
-    
-    if [[ "$proto_input" != "tcp" && "$proto_input" != "udp" ]]; then
-        log_error "Invalid protocol. Must be 'tcp' or 'udp'"
-        wait_key
-        return
-    fi
-    
-    # Label
-    printf "  Label (optional, e.g., 'web-server'): "
-    ui_show_cursor
-    stty echo
-    read -r label_input
-    stty -echo
-    ui_hide_cursor
-    label_input="${label_input:-user-defined}"
-    
-    # Confirm
-    printf "\n  Adding: ${T_BOLD}$port_input/$proto_input${T_RESET} ($label_input)\n"
-    printf "  Continue? [Y/n]: "
-    read -r confirm
-    
-    if [[ "${confirm,,}" != "n" ]]; then
-        add_firewall_port "$port_input" "$proto_input" "$label_input"
-    else
-        log_info "Cancelled"
-    fi
+    port=$(ui_prompt "Port number (1-65535)")
+    [[ -z "$port" ]] && return
+    if ! valid_port "$port"; then log_error "Invalid port number"; wait_key; return; fi
+    proto=$(ui_prompt "Protocol (tcp or udp)" "tcp"); proto="${proto,,}"
+    if [[ "$proto" != "tcp" && "$proto" != "udp" ]]; then log_error "Enter tcp or udp"; wait_key; return; fi
+    label=$(ui_prompt "Label" "user-defined")
+    printf "\n"
+    if ui_confirm "Open port $port/$proto to everybody?"; then add_firewall_port "$port" "$proto" "$label"; else log_info "Cancelled"; fi
     wait_key
 }
 
 firewall_remove_port_wizard() {
+    local port proto
     ui_draw_header_mini "Remove Firewall Port"
-    
-    local vpn_port=$(db_get_config "listen_port")
-    vpn_port="${vpn_port:-51820}"
-    
-    printf "  Enter port to close:\n\n"
-    
-    # Port number
-    printf "  Port number: "
-    read -r port_input
-    
-    # Protocol
-    printf "  Protocol [tcp/udp] (default: tcp): "
-    read -r proto_input
-    proto_input="${proto_input:-tcp}"
-    
-    # Safety check for SSH
-    if [[ "$port_input" == "22" && "$proto_input" == "tcp" ]]; then
-        printf "\n  ${T_RED}${T_BOLD}WARNING:${T_RESET} Removing SSH port will lock you out!\n"
-        printf "  Are you SURE? Type 'YES' to confirm: "
-        read -r ssh_confirm
-        if [[ "$ssh_confirm" != "YES" ]]; then
-            log_info "Cancelled"
-            wait_key
-            return
-        fi
-    fi
-    
-    remove_firewall_port "$port_input" "$proto_input"
+    port=$(ui_prompt "Port number to close")
+    [[ -z "$port" ]] && return
+    proto=$(ui_prompt "Protocol (tcp or udp)" "tcp")
+    remove_firewall_port "$port" "${proto,,}"
     wait_key
 }
 
-firewall_presets_menu() {
+draw_firewall_presets() {
     ui_draw_header_mini "Firewall Presets"
-    
-    printf "  Quick port configurations:\n\n"
-    
-    menu_option "1" "Minimal" "SSH only (port 22)"
-    menu_option "2" "Web Server" "SSH + HTTP + HTTPS (22, 80, 443)"
-    menu_option "3" "Web + Honeypot" "SSH + HTTP + HTTPS + 2222"
-    menu_option "4" "Development" "SSH + common dev ports (22, 3000, 8080)"
+    printf "    A preset replaces your own port rules.\n"
+    printf "    SSH, VPN and Web UI ports always stay open.\n\n"
+    menu_option "1" "Minimal" "No other ports"
+    menu_option "2" "Web Server" "80, 443"
+    menu_option "3" "Web + Honeypot" "80, 443, 2222"
+    menu_option "4" "Development" "3000, 8080"
     printf "\n"
     menu_option "B" "Back" ""
-    
-    ui_draw_footer "[1-4] Apply preset  [B] Back"
-    printf "\n${T_CYAN}❯${T_RESET} "
-    
-    local key=$(read_key)
-    case "$key" in
+    ui_menu_footer
+}
+
+firewall_presets_menu() {
+    ui_menu draw_firewall_presets -
+    case "$KEY" in
         1) apply_firewall_preset "minimal" ;;
         2) apply_firewall_preset "webserver" ;;
         3) apply_firewall_preset "webhoneypot" ;;
         4) apply_firewall_preset "development" ;;
-        b|B|$'\x1b') return ;;
     esac
 }
 
 apply_firewall_preset() {
-    local preset="$1"
-    local vpn_port=$(db_get_config "listen_port")
-    vpn_port="${vpn_port:-51820}"
-    
-    printf "\n  ${T_YELLOW}This will reset your ports to the preset. Continue? [y/N]: ${T_RESET}"
-    read -r confirm
-    
-    if [[ "${confirm,,}" != "y" ]]; then
-        log_info "Cancelled"
-        wait_key
-        return
-    fi
-    
-    # Delete and recreate ports table with preset
-    nft delete table inet samnet-ports 2>/dev/null || true
-    
-    case "$preset" in
-        minimal)
-            nft -f - <<EOF
-table inet samnet-ports {
-    chain input {
-        type filter hook input priority -10; policy drop;
-        ip protocol icmp accept
-        udp dport $vpn_port accept comment "wireguard-vpn"
-        tcp dport 22 accept comment "ssh"
-    }
-}
-EOF
-            log_success "Applied 'Minimal' preset (SSH + VPN only)"
-            ;;
-        webserver)
-            nft -f - <<EOF
-table inet samnet-ports {
-    chain input {
-        type filter hook input priority -10; policy drop;
-        ip protocol icmp accept
-        udp dport $vpn_port accept comment "wireguard-vpn"
-        tcp dport 22 accept comment "ssh"
-        tcp dport 80 accept comment "http"
-        tcp dport 443 accept comment "https"
-    }
-}
-EOF
-            log_success "Applied 'Web Server' preset (SSH + HTTP + HTTPS)"
-            ;;
-        webhoneypot)
-            nft -f - <<EOF
-table inet samnet-ports {
-    chain input {
-        type filter hook input priority -10; policy drop;
-        ip protocol icmp accept
-        udp dport $vpn_port accept comment "wireguard-vpn"
-        tcp dport 22 accept comment "ssh"
-        tcp dport 80 accept comment "http"
-        tcp dport 443 accept comment "https"
-        tcp dport 2222 accept comment "honeypot"
-    }
-}
-EOF
-            log_success "Applied 'Web + Honeypot' preset"
-            ;;
-        development)
-            nft -f - <<EOF
-table inet samnet-ports {
-    chain input {
-        type filter hook input priority -10; policy drop;
-        ip protocol icmp accept
-        udp dport $vpn_port accept comment "wireguard-vpn"
-        tcp dport 22 accept comment "ssh"
-        tcp dport 3000 accept comment "dev-server"
-        tcp dport 8080 accept comment "alt-http"
-    }
-}
-EOF
-            log_success "Applied 'Development' preset"
-            ;;
+    local rules="" spec closed port proto prog
+    case "$1" in
+        minimal) ;;
+        webserver) spec="80:http 443:https" ;;
+        webhoneypot) spec="80:http 443:https 2222:honeypot" ;;
+        development) spec="3000:dev-server 8080:alt-http" ;;
+        *) log_error "Unknown preset: $1"; return 1 ;;
     esac
+    fw_require_samnet_mode || { wait_key; return 1; }
+    # shellcheck disable=SC2086
+    for port in ${spec:-}; do rules+="tcp dport ${port%:*} accept comment \"${port#*:}\""$'\n'; done
     
-    persist_samnet_ports
+    closed=$(fw_user_rules | sed 's/ comment ".*//' | grep -vxF -f <(sed 's/ comment ".*//' <<< "$rules" | grep . || echo "-"))
+    if [[ -n "$closed" ]]; then
+        printf "\n  These rules of yours will be removed:\n"
+        sed 's/^/    - /' <<< "$closed"
+        while read -r port proto prog; do
+            [[ -n "$port" ]] && grep -qE "^$proto dport $port accept" <<< "$closed" && log_warn "$prog listens on $port/$proto and can no longer be reached from outside."
+        done < <(fw_listeners)
+    fi
+    printf "\n"
+    if ! ui_confirm "Apply this preset?"; then log_info "Cancelled. Nothing was changed."; wait_key; return; fi
+    if fw_ports_commit <<< "$rules"; then log_success "Preset applied. SSH stays open on: $(fw_ssh_ports | tr '\n' ' ')"; fi
     wait_key
 }
 
+# Uses $detected and $current of run_firewall_mode_wizard.
+draw_firewall_mode() {
+    ui_draw_header_mini "Firewall Mode"
+    [[ -z "$detected" ]] || printf "    ${T_YELLOW}This server already uses a firewall: %s. Recommended: 2${T_RESET}\n\n" "$detected"
+    printf "    Current choice: ${T_BOLD}%s${T_RESET}\n\n" "$current"
+    menu_option "1" "SamNet Managed" "Only the ports you allow here are open"
+    menu_option "2" "External Firewall" "UFW, firewalld or your own rules decide"
+    menu_option "3" "No Firewall" "SamNet blocks nothing"
+    menu_option "B" "Back" "Keep the current choice"
+    printf "\n    ${T_DIM}VPN routing works in every mode.${T_RESET}\n"
+    ui_menu_footer
+}
+
+# run_firewall_mode_wizard [install]
+# During an install it only stores the choice in W_FW/W_KEEP. Otherwise it saves and
+# applies the new mode. Returns 1 for "back".
 run_firewall_mode_wizard() {
-    # Optional parameter: pass "install" to bypass WireGuard check during installation
-    local install_mode="${1:-}"
+    local install_mode="${1:-}" current detected key new keep=yes list
+    detected=$(fw_detect_external)
+    if [[ "$install_mode" == "install" ]]; then current="$W_FW"; else current=$(get_firewall_mode); fi
     
-    ui_draw_header_mini "Firewall Mode Selection"
+    while true; do
+        ui_menu draw_firewall_mode -
+        case "$KEY" in
+            1) new=samnet; break ;;
+            2) new=external; break ;;
+            3) new=none; break ;;
+            b|B|$'\x1b') return 1 ;;
+        esac
+    done
+    printf "\n"
     
-    # Detect existing firewalls
-    local detected=""
-    if systemctl is-active --quiet ufw 2>/dev/null; then
-        detected="UFW (active)"
-    elif command -v ufw &>/dev/null; then
-        detected="UFW (installed)"
-    fi
-    if iptables -L INPUT -n 2>/dev/null | grep -qE "DROP|REJECT" && [[ -z "$detected" ]]; then
-        detected="${detected:+$detected, }iptables rules detected"
-    fi
-    
-    if [[ -n "$detected" ]]; then
-        printf "  ${T_YELLOW}Detected: $detected${T_RESET}\n\n"
-    fi
-    
-    local current_mode=$(db_get_config "firewall_mode")
-    # Smart default: if UFW is active and no mode set, default to external
-    if [[ -z "$current_mode" ]]; then
-        if ufw status 2>/dev/null | grep -q "Status: active"; then
-            current_mode="external"
-        else
-            current_mode="samnet"
+    if [[ "$new" == "samnet" ]]; then
+        [[ -z "$detected" ]] || log_warn "$detected stays active too. A port must then be open in both."
+        printf "    SSH stays open: port %s\n" "$(fw_ssh_ports | tr '\n' ' ')"
+        list=""
+        if [[ "$current" != "samnet" || ! -s "$FW_PORTS_FILE" ]]; then list=$(fw_listeners); fi
+        if [[ -n "$list" ]]; then
+            printf "\n    Other programs that can be reached on this server now:\n\n"
+            awk '{ printf "      %-6s %-4s %s\n", $1, $2, $3 }' <<< "$list"
+            printf "\n    Keep these ports open? With 'n' they are closed. [Y/n] "
+            key=$(read_key_static); printf "%s\n" "$key"
+            if [[ "${key,,}" == "n" ]]; then keep=no; fi
         fi
+    elif [[ "$new" == "none" ]]; then
+        ui_confirm "Every program on this server can then be reached. Continue?" || return 1
     fi
-    printf "  Current mode: ${T_BOLD}$current_mode${T_RESET}\n\n"
     
-    printf "  ${T_BOLD}Select firewall mode:${T_RESET}\n\n"
-    
-    menu_option "1" "SamNet Managed" "Control ports via this TUI"
-    printf "      ${T_DIM}├─ Secure by default (policy: drop)${T_RESET}\n"
-    printf "      ${T_DIM}└─ ⚠ Don't use UFW/iptables for ports${T_RESET}\n\n"
-    
-    menu_option "2" "External Firewall" "You manage ports externally"
-    printf "      ${T_DIM}├─ SamNet only handles VPN routing${T_RESET}\n"
-    printf "      ${T_DIM}└─ Use UFW, iptables, etc. for ports${T_RESET}\n\n"
-    
-    menu_option "3" "No Firewall" "All ports open (dangerous)"
-    printf "      ${T_DIM}└─ Not recommended for production${T_RESET}\n\n"
-    
-    menu_option "B" "Back" "Keep current mode"
-    
-    ui_draw_footer "[1-3] Select mode  [B] Back"
-    printf "\n${T_CYAN}❯${T_RESET} "
-    
-    local key=$(read_key)
-    case "$key" in
-        1)
-            # ─── Safety Check: WireGuard must be installed (bypass during install) ───
-            if [[ "$install_mode" != "install" ]] && [[ ! -f /etc/wireguard/wg0.conf ]]; then
-                printf "\n  ${T_RED}${T_BOLD}Cannot select SamNet Managed mode!${T_RESET}\n"
-                printf "  ${T_YELLOW}WireGuard is not installed.${T_RESET}\n\n"
-                printf "  SamNet Managed mode requires WireGuard to be installed first.\n"
-                printf "  This prevents accidentally overwriting your existing firewall rules.\n\n"
-                printf "  ${T_DIM}Options:${T_RESET}\n"
-                printf "  ${T_DIM}  • Run installer: ${T_CYAN}samnet --zero-touch${T_RESET}\n"
-                printf "  ${T_DIM}  • Use External Firewall mode with UFW/iptables${T_RESET}\n"
-                wait_key
-                return
-            fi
-
-            
-            # ─── Smart Switch to SamNet Mode ───
-            local vpn_port=$(db_get_config "listen_port")
-            vpn_port="${vpn_port:-51820}"
-            
-            # Check if samnet-ports exists
-            if ! nft list table inet samnet-ports &>/dev/null; then
-                # Detect listening services that need ports opened
-                printf "\n  ${T_CYAN}Scanning for listening services...${T_RESET}\n"
-                
-                local detected_ports=()
-                local detected_procs=()
-                
-                # Scan common ports using ss
-                if command -v ss &>/dev/null; then
-                    while read -r port proc; do
-                        [[ -n "$port" ]] && detected_ports+=("$port") && detected_procs+=("$proc")
-                    done < <(ss -tlnp 2>/dev/null | grep LISTEN | awk '{
-                        port = $4; sub(/.*:/, "", port);
-                        proc = $6; gsub(/.*"/, "", proc); gsub(/".*/, "", proc);
-                        if (port ~ /^[0-9]+$/ && port != "22") print port, proc
-                    }' | head -15)
-                fi
-                
-                # Filter to well-known ports that users likely want open
-                local ports_to_add=()
-                local labels=()
-                
-                for i in "${!detected_ports[@]}"; do
-                    local p="${detected_ports[$i]}"
-                    local proc="${detected_procs[$i]}"
-                    case "$p" in
-                        80)   ports_to_add+=("80:tcp"); labels+=("http ($proc)") ;;
-                        443)  ports_to_add+=("443:tcp"); labels+=("https ($proc)") ;;
-                        2222) ports_to_add+=("2222:tcp"); labels+=("alt-ssh/honeypot ($proc)") ;;
-                        3000) ports_to_add+=("3000:tcp"); labels+=("dev-server ($proc)") ;;
-                        8080) ports_to_add+=("8080:tcp"); labels+=("alt-http ($proc)") ;;
-                        8443) ports_to_add+=("8443:tcp"); labels+=("alt-https ($proc)") ;;
-                        8081|8082) ports_to_add+=("$p:tcp"); labels+=("docker-proxy ($proc)") ;;
-                    esac
-                done
-                
-                if [[ ${#ports_to_add[@]} -gt 0 ]]; then
-                    printf "\n  ${T_YELLOW}⚠ Detected services that need open ports:${T_RESET}\n\n"
-                    for i in "${!ports_to_add[@]}"; do
-                        local port_proto="${ports_to_add[$i]}"
-                        local label="${labels[$i]}"
-                        printf "    ${T_GREEN}•${T_RESET} %-10s %s\n" "${port_proto%:*}/tcp" "$label"
-                    done
-                    printf "\n  ${T_CYAN}Without these ports, services will be blocked!${T_RESET}\n"
-                    printf "  Add detected ports to firewall? [Y/n]: "
-                    read -r add_confirm
-                    
-                    if [[ "${add_confirm,,}" != "n" ]]; then
-                        # Create samnet-ports with detected services
-                        local nft_rules="table inet samnet-ports {\n    chain input {\n        type filter hook input priority -10; policy drop;\n        ip protocol icmp accept\n        udp dport $vpn_port accept comment \"wireguard-vpn\"\n        tcp dport 22 accept comment \"ssh\"\n"
-                        
-                        for i in "${!ports_to_add[@]}"; do
-                            local port_proto="${ports_to_add[$i]}"
-                            local port="${port_proto%:*}"
-                            local proto="${port_proto#*:}"
-                            local label="${labels[$i]%% (*}"  # Remove process name
-                            nft_rules+="        $proto dport $port accept comment \"$label\"\n"
-                        done
-                        
-                        nft_rules+="    }\n}\n"
-                        
-                        echo -e "$nft_rules" | nft -f -
-                        persist_samnet_ports
-                        log_success "Created firewall with ${#ports_to_add[@]} detected ports + SSH + VPN"
-                    else
-                        # User declined - create minimal
-                        create_samnet_ports_table "$vpn_port"
-                        log_warn "Created minimal firewall (SSH + VPN only)"
-                    fi
-                else
-                    # No services detected - create minimal
-                    create_samnet_ports_table "$vpn_port"
-                    log_success "Created firewall with SSH + VPN"
-                fi
-            else
-                log_info "Using existing samnet-ports table"
-            fi
-            
-            db_set_config "firewall_mode" "samnet"
-            log_success "Switched to SamNet-managed firewall"
-            ;;
-        2)
-            db_set_config "firewall_mode" "external"
-            # Remove samnet-ports table to avoid conflicts
-            if nft list table inet samnet-ports &>/dev/null; then
-                printf "\n  ${T_YELLOW}Remove samnet-ports table? (recommended to avoid conflicts) [Y/n]: ${T_RESET}"
-                read -r remove_confirm
-                if [[ "${remove_confirm,,}" != "n" ]]; then
-                    nft delete table inet samnet-ports 2>/dev/null
-                    rm -f /etc/samnet-ports.nft
-                    log_info "Removed samnet-ports table"
-                fi
-            fi
-            log_success "Switched to external firewall mode"
-            log_info "Remember to open necessary ports with your firewall tool!"
-            ;;
-        3)
-            printf "\n  ${T_RED}${T_BOLD}WARNING:${T_RESET} No firewall means ALL ports are open!\n"
-            printf "  Type 'CONFIRM' to proceed: "
-            read -r confirm
-            if [[ "$confirm" == "CONFIRM" ]]; then
-                db_set_config "firewall_mode" "none"
-                nft delete table inet samnet-ports 2>/dev/null
-                rm -f /etc/samnet-ports.nft
-                log_warn "Firewall disabled - all ports open"
-            else
-                log_info "Cancelled"
-            fi
-            ;;
-        b|B|$'\x1b') return 1 ;;  # Return non-zero to signal "go back"
-    esac
+    if [[ "$install_mode" == "install" ]]; then W_FW="$new"; W_KEEP="$keep"; return 0; fi
+    if [[ ! -f "$WG_CONF" ]]; then
+        log_error "SamNet-WG is not installed yet. Run the installer first."
+        wait_key; return 1
+    fi
+    if ui_confirm "Change the firewall mode to '$new' now?"; then
+        db_set_config firewall_mode "$new"
+        FW_KEEP_PORTS="$keep"
+        if ! apply_firewall; then
+            FW_KEEP_PORTS=yes
+            db_set_config firewall_mode "$current"
+            log_error "The mode was not changed. Going back to '$current'."
+            apply_firewall >/dev/null
+        fi
+        FW_KEEP_PORTS=yes
+    else log_info "Cancelled. Nothing was changed."; fi
     wait_key
+    return 0
 }
 
-
-# ─── Show All Active Firewall Rules in Table Format ──────────────────────────
+# ─── Open ports and listening programs ───────────────────────────────────────
 
 show_firewall_rules_table() {
-    # Collect all output into a variable so we can pipe to less
-    local output=""
-    local current_table=""
-    
-    output+="  ${T_BOLD}Open ports from all firewall sources:${T_RESET}\n\n"
-    output+="  ${T_CYAN}PORT     PROTO   SOURCE             ACTION${T_RESET}\n"
-    output+="  ${T_DIM}──────────────────────────────────────────────────────${T_RESET}\n"
-    
-    # ─── 1. Scan nftables (only samnet/honeypot tables, skip UFW internal) ───
-    if command -v nft &>/dev/null; then
-        while IFS= read -r line; do
-            if [[ "$line" =~ ^table[[:space:]]+(inet|ip|ip6)[[:space:]]+([a-zA-Z0-9_-]+) ]]; then
-                current_table="${BASH_REMATCH[2]}"
-            fi
-            [[ "$current_table" == "filter" ]] && continue
-            case "$current_table" in
-                samnet-filter|samnet-ports|honeypot|nat) ;;
-                *) continue ;;
-            esac
-            if [[ "$line" =~ (tcp|udp)[[:space:]]dport[[:space:]]([0-9]+) ]]; then
-                local proto="${BASH_REMATCH[1]}"
-                local port="${BASH_REMATCH[2]}"
-                local action="ACCEPT" color="${T_GREEN}"
-                [[ "$line" =~ accept ]] && action="ACCEPT" && color="${T_GREEN}"
-                [[ "$line" =~ drop ]] && action="DROP" && color="${T_RED}"
-                [[ "$line" =~ redirect ]] && action="REDIRECT" && color="${T_YELLOW}"
-                [[ "$line" =~ reject ]] && action="REJECT" && color="${T_RED}"
-                local src_color="${T_DIM}"
-                case "$current_table" in
-                    samnet-filter) src_color="${T_CYAN}" ;;
-                    samnet-ports) src_color="${T_GREEN}" ;;
-                    honeypot) src_color="${T_MAGENTA}" ;;
-                esac
-                output+="  ${color}$(printf '%-8s' "$port")${T_RESET} $(printf '%-7s' "$proto") ${src_color}$(printf '%-18s' "$current_table")${T_RESET} ${color}$(printf '%-12s' "$action")${T_RESET}\n"
-            fi
-        done < <(nft list ruleset 2>/dev/null)
-    fi
-    
-    # ─── 2. Check UFW ───
-    if command -v ufw &>/dev/null; then
-        local ufw_status=$(ufw status 2>/dev/null | head -1)
-        if [[ "$ufw_status" == *"active"* ]]; then
-            output+="\n  ${T_DIM}──────────────────────────────────────────────────────${T_RESET}\n"
-            output+="  ${T_BOLD}UFW (active):${T_RESET}\n"
-            
-            while IFS= read -r line; do
-                [[ -z "$line" ]] && continue
-                [[ "$line" == "Status:"* ]] && continue
-                [[ "$line" == "To"*"Action"* ]] && continue
-                [[ "$line" == "--"* ]] && continue
-                
-                local port="" proto="" action="ALLOW" ipver=""
-                [[ "$line" =~ "(v6)" ]] && ipver="v6"
-                
-                if [[ "$line" =~ ^([0-9]+)/(tcp|udp) ]]; then
-                    port="${BASH_REMATCH[1]}"; proto="${BASH_REMATCH[2]}"
-                elif [[ "$line" =~ ^([0-9]+)[[:space:]]on[[:space:]]([a-z0-9]+) ]]; then
-                    port="${BASH_REMATCH[1]}"; proto="on ${BASH_REMATCH[2]}"
-                elif [[ "$line" =~ ^([0-9]+)[[:space:]] ]] && [[ ! "$line" =~ "/" ]]; then
-                    port="${BASH_REMATCH[1]}"; proto="both"
-                fi
-                
-                [[ "$line" =~ ALLOW ]] && action="ALLOW"
-                [[ "$line" =~ DENY ]] && action="DENY"
-                
-                if [[ -n "$port" ]]; then
-                    local color="${T_GREEN}"
-                    [[ "$action" == "DENY" ]] && color="${T_RED}"
-                    local source="UFW"
-                    [[ -n "$ipver" ]] && source="UFW (v6)"
-                    output+="  ${color}$(printf '%-8s' "$port")${T_RESET} $(printf '%-7s' "$proto") ${T_BLUE}$(printf '%-18s' "$source")${T_RESET} ${color}$(printf '%-12s' "$action")${T_RESET}\n"
-                fi
-            done < <(ufw status 2>/dev/null)
-        else
-            output+="\n  ${T_DIM}UFW: inactive${T_RESET}\n"
+    fw_pager "Open Ports" "$(
+        printf "  ${T_BOLD}Firewall mode: %s${T_RESET}\n" "$(get_firewall_mode)"
+        if nft list table inet samnet-ports &>/dev/null; then
+            printf "\n  ${T_CYAN}%-20s %-7s %s${T_RESET}\n" "OPEN PORT" "PROTO" "NAME"
+            fw_open_ports | awk -F'|' '{ printf "  %-20s %-7s %s\n", $1, $2, $3 }'
         fi
-    fi
-    
-    # ─── 3. Listening Services ───
-    output+="\n  ${T_DIM}──────────────────────────────────────────────────────${T_RESET}\n"
-    output+="  ${T_BOLD}Listening Services:${T_RESET} ${T_DIM}(top 10)${T_RESET}\n"
-    if command -v ss &>/dev/null; then
-        while read -r line; do
-            local port=$(echo "$line" | awk '{print $4}' | grep -oE '[0-9]+$')
-            local proc=$(echo "$line" | grep -oP 'users:\(\("\K[^"]+' || echo "-")
-            [[ -n "$port" ]] && output+="  ${T_DIM}$(printf '%-8s' "$port") tcp     $(printf '%-18s' "${proc:0:15}") (listening)${T_RESET}\n"
-        done < <(ss -tlnp 2>/dev/null | grep LISTEN | head -10)
-    fi
-    
-    output+="\n  ${T_DIM}Navigation: ↑↓/PgUp/PgDn to scroll, q to exit${T_RESET}\n"
-    
-    # Clear screen and display with scrolling via less
-    clear
-    printf "\n    ${T_GREEN}▸${T_RESET} ${T_WHITE}SAMNET${T_RESET} │ ${T_CYAN}Active Firewall Rules${T_RESET}\n"
-    printf "  ────────────────────────────────────────────────────────────────────────────────────\n\n"
-    
-    # Use less with color support and exit if content fits
-    echo -e "$output" | less -RFX
+        if ufw status 2>/dev/null | grep -q "^Status: active"; then
+            printf "\n  ${T_CYAN}UFW${T_RESET}\n"; ufw status | sed '1d;/^$/d;s/^/  /'
+        fi
+        if firewall-cmd --state &>/dev/null; then
+            printf "\n  ${T_CYAN}FIREWALLD${T_RESET}\n"; firewall-cmd --list-all | sed 's/^/  /'
+        fi
+        printf "\n  ${T_CYAN}%-20s %-7s %s${T_RESET}\n" "PORT IN USE" "PROTO" "PROGRAM"
+        ss -Hlntup 2>/dev/null | awk '{ prog = "-"; if (match($0, /"[^"]+"/)) prog = substr($0, RSTART + 1, RLENGTH - 2)
+            line = sprintf("  %-20s %-7s %s", $5, $1, prog); if (!seen[line]++) print line }'
+    )"
 }
 
-
 show_firewall_status() {
-    ui_draw_header_mini "Firewall Rules"
-    printf "    ${T_CYAN}${T_BOLD}Active nftables Rules:${T_RESET}\n"
-    printf "    ${T_DIM}────────────────────────────────────────────${T_RESET}\n"
-    nft list ruleset 2>/dev/null | head -50 | while read line; do
-        printf "    ${T_DIM}%s${T_RESET}\n" "$line"
-    done
-    wait_key
+    fw_pager "Active nftables Rules" "$(nft list ruleset 2>&1 | sed 's/^/  /')"
+}
+
+# fw_pager TITLE TEXT: short text waits for a key, long text can be scrolled.
+fw_pager() {
+    ui_draw_header_mini "$1"
+    if (( $(wc -l <<< "$2") > ${TERM_ROWS:-24} - 8 )) && command -v less &>/dev/null; then
+        less -R -P "Arrows or PgUp/PgDn to scroll, q to go back" <<< "$2"
+    else
+        printf '%s\n' "$2"
+        wait_key
+    fi
 }
 
 # Show Logs Screen
 show_logs_screen() {
     ui_draw_header_mini "System Logs"
-    printf "    ${T_CYAN}${T_BOLD}Recent API Logs:${T_RESET}\n"
-    printf "    ${T_DIM}────────────────────────────────────────────${T_RESET}\n"
-    # Try both names just in case, preferring samnet-wg-api
-    docker logs samnet-wg-api 2>&1 | tail -20 | while read line; do
-        printf "    ${T_DIM}%s${T_RESET}\n" "$line"
-    done
+    printf "    ${T_CYAN}${T_BOLD}WireGuard:${T_RESET}\n"
+    journalctl -u wg-quick@wg0 --no-pager -n 10 2>/dev/null | sed 's/^/    /'
+    printf "\n    ${T_CYAN}${T_BOLD}API:${T_RESET}\n"
+    if docker inspect samnet-wg-api &>/dev/null; then
+        docker logs --tail 20 samnet-wg-api 2>&1 | cut -c "1-$((TERM_COLS - 6))" | sed 's/^/    /'
+    else
+        printf "    ${T_DIM}The API container is not deployed.${T_RESET}\n"
+    fi
     wait_key
 }
 
-# Traffic Stats Display (Live Mode)
+# Live transfer per peer
 show_traffic_stats() {
-    local client_dir="$INSTALL_DIR/clients"
-    
-    # Build pubkey -> name map once
-    declare -A peer_names
-    if [[ -d "$client_dir" ]]; then
-        for conf in "$client_dir"/*.conf; do
-            [[ -e "$conf" ]] || continue
-            local priv=$(grep "PrivateKey" "$conf" 2>/dev/null | cut -d= -f2 | tr -d ' ')
-            if [[ -n "$priv" ]]; then
-                local pub=$(echo "$priv" | wg pubkey 2>/dev/null)
-                if [[ -n "$pub" ]]; then
-                    peer_names["$pub"]=$(basename "$conf" .conf)
-                fi
-            fi
-        done
-    fi
-    
-    # Live refresh loop
+    local interval key rows
     while true; do
-        ui_clear
+        get_term_size
         ui_draw_header_mini "Traffic Statistics (Live)"
+        printf "    ${T_DIM}Counted since WireGuard started. Totals per peer: Peer Management > View Usage.${T_RESET}\n\n"
         
-        printf "    ${T_CYAN}${T_BOLD}Per-Peer Transfer Statistics${T_RESET}  ${T_DIM}[Press Q to exit]${T_RESET}\n"
-        printf "    ${T_DIM}────────────────────────────────────────────────────────${T_RESET}\n"
-        printf "    ${T_WHITE}%-24s %12s %12s %12s${T_RESET}\n" "PEER" "RECEIVED" "SENT" "LAST SEEN"
-        printf "    ${T_DIM}────────────────────────────────────────────────────────${T_RESET}\n"
-        
-        local total_rx=0 total_tx=0 peer_count=0
-        
-        # Parse wg show output
-        while IFS=$'\t' read -r pubkey preshared endpoint allowed_ips handshake rx tx keepalive; do
-            [[ -z "$pubkey" || "$pubkey" == "$(cat /etc/wireguard/publickey 2>/dev/null)" ]] && continue
-            
-            local name="${peer_names[$pubkey]:-${pubkey:0:8}...}"
-            
-            # Format bytes
-            local rx_fmt=$(numfmt --to=iec-i --suffix=B $rx 2>/dev/null || echo "${rx}B")
-            local tx_fmt=$(numfmt --to=iec-i --suffix=B $tx 2>/dev/null || echo "${tx}B")
-            
-            # Format handshake time
-            local hs_fmt="never"
-            if [[ "$handshake" != "0" && -n "$handshake" ]]; then
-                local now=$(date +%s)
-                local diff=$((now - handshake))
-                if [[ $diff -lt 60 ]]; then
-                    hs_fmt="${diff}s ago"
-                elif [[ $diff -lt 3600 ]]; then
-                    hs_fmt="$((diff/60))m ago"
-                elif [[ $diff -lt 86400 ]]; then
-                    hs_fmt="$((diff/3600))h ago"
-                else
-                    hs_fmt="$((diff/86400))d ago"
-                fi
-            fi
-            
-            printf "    %-24s %12s %12s %12s\n" "$name" "$rx_fmt" "$tx_fmt" "$hs_fmt"
-            
-            ((total_rx += rx))
-            ((total_tx += tx))
-            ((peer_count++))
-        done < <(wg show wg0 dump 2>/dev/null | tail -n +2)
-        
-        printf "    ${T_DIM}────────────────────────────────────────────────────────${T_RESET}\n"
-        
-        local total_rx_fmt=$(numfmt --to=iec-i --suffix=B $total_rx 2>/dev/null || echo "${total_rx}B")
-        local total_tx_fmt=$(numfmt --to=iec-i --suffix=B $total_tx 2>/dev/null || echo "${total_tx}B")
-        printf "    ${T_GREEN}%-24s %12s %12s${T_RESET}\n" "TOTAL ($peer_count peers)" "$total_rx_fmt" "$total_tx_fmt"
-        
-        # Adaptive refresh interval: 5s for <10 peers, 10s for <50, 20s for <100, 30s for 100+
-        local refresh_interval=5
-        if [[ $peer_count -ge 100 ]]; then
-            refresh_interval=30
-        elif [[ $peer_count -ge 50 ]]; then
-            refresh_interval=20
-        elif [[ $peer_count -ge 10 ]]; then
-            refresh_interval=10
+        if ! wg_is_up; then
+            printf "    ${T_YELLOW}WireGuard is not running.${T_RESET}\n"
+            interval=5
+        else
+            rows=$((TERM_ROWS - 14)); [[ $rows -lt 5 ]] && rows=5
+            # Names come from the database; peers added by hand show the start of their key.
+            {
+                db_query "SELECT 'N', public_key, name FROM peers;" 2>/dev/null
+                wg show wg0 dump 2>/dev/null | awk -F'\t' 'NR > 1 { print "P|" $1 "|" $5 "|" $6 "|" $7 }'
+            } | awk -F'|' -v now="$(date +%s)" -v rows="$rows" -v ok="$T_GREEN" -v dim="$T_DIM" -v off="$T_RESET" '
+                function size(b,   u) { u = 1; while (b >= 1024 && u < 5) { b /= 1024; u++ } return sprintf(u == 1 ? "%d %s" : "%.1f %s", b, substr("B  KiBMiBGiBTiB", u * 3 - 2, 3)) }
+                function ago(t,   d) {
+                    if (t == 0) return "never"
+                    d = now - t
+                    return d < 60 ? d "s ago" : d < 3600 ? int(d / 60) "m ago" : d < 86400 ? int(d / 3600) "h ago" : int(d / 86400) "d ago"
+                }
+                $1 == "N" { name[$2] = $3 }
+                $1 == "P" {
+                    n++; rx += $4; tx += $5
+                    nm[n] = ($2 in name) ? name[$2] : substr($2, 1, 10) "..."
+                    r[n] = $4; t[n] = $5; h[n] = $3
+                }
+                END {
+                    printf "    %-32s %12s %12s %12s\n", "PEER", "RECEIVED", "SENT", "HANDSHAKE"
+                    # Busiest first, as many as fit on the screen
+                    for (k = 1; k <= n && k <= rows; k++) {
+                        best = 0
+                        for (i = 1; i <= n; i++) if (!(i in done) && (!best || r[i] + t[i] > r[best] + t[best])) best = i
+                        done[best] = 1
+                        printf "    %-32s %12s %12s %12s\n", nm[best], size(r[best]), size(t[best]), ago(h[best])
+                    }
+                    if (n > rows) printf "    %s... and %d more%s\n", dim, n - rows, off
+                    printf "\n    %s%-32s %12s %12s%s\n", ok, "TOTAL (" n + 0 " peers)", size(rx), size(tx), off
+                }'
+            interval=5
         fi
         
-        printf "\n    ${T_DIM}Refreshing in ${refresh_interval}s... (Q to quit)${T_RESET}\n"
-        
-        # Wait for keypress or timeout
-        if read -t $refresh_interval -n 1 key 2>/dev/null; then
-            case "$key" in
-                q|Q) return ;;
-            esac
+        printf "\n    ${T_DIM}Refreshes every ${interval}s. [B] Back${T_RESET}\n"
+        if read -rsn1 -t "$interval" key; then
+            case "$key" in b|B|q|Q|$'\x1b') return ;; esac
+        elif [[ $? -le 128 ]]; then
+            return   # end of input, not a timeout
         fi
     done
 }
 
 # Observability Screen
+draw_observability() {
+    ui_draw_header_mini "Observability"
+
+    menu_option "1" "Live Status" "Watch mode"
+    menu_option "2" "Traffic Stats" "Live transfer per peer"
+    menu_option "3" "Health Check" "VPN, firewall, API"
+    menu_option "4" "Logs" "WireGuard and API"
+    printf "\n"
+    menu_option "B" "Back" ""
+    ui_menu_footer
+}
+
 screen_observability() {
     while true; do
-        ui_draw_header_mini "Observability"
-        
-        menu_option "1" "Live Status" "Watch mode"
-        menu_option "2" "Traffic Stats" "Bandwidth usage"
-        menu_option "3" "Health Check" "API and WG status"
-        printf "\n"
-        menu_option "B" "Back" ""
-        
-        ui_draw_footer "[1-3] Select  [B] Back"
-        printf "\n${T_CYAN}❯${T_RESET} "
-        
-        local key=$(read_key)
-        case "$key" in
+        ui_menu draw_observability
+        case "$KEY" in
             1) run_watch_mode ;;
             2) show_traffic_stats ;;
             3) check_health ;;
+            4) show_logs_screen ;;
+            q|Q) cleanup_exit 0 ;;
             b|B|$'\x1b') return ;;
         esac
     done
 }
 
 # Health Check
+# health_line ok|warn|fail TEXT
+health_line() {
+    case "$1" in
+        ok)   printf "    ${T_GREEN}✓${T_RESET} %s\n" "$2" ;;
+        warn) printf "    ${T_YELLOW}⚠${T_RESET} %s\n" "$2" ;;
+        *)    printf "    ${T_RED}✗${T_RESET} %s\n" "$2" ;;
+    esac
+}
+
 check_health() {
     ui_draw_header_mini "Health Check"
     
-    printf "    ${T_CYAN}Running health checks...${T_RESET}\n\n"
+    if wg_is_up; then health_line ok "WireGuard interface wg0 is up"
+    else health_line fail "WireGuard interface wg0 is down"; fi
     
-    # WireGuard
-    if wg show wg0 &>/dev/null; then
-        printf "    ${T_GREEN}✓${T_RESET} WireGuard interface\n"
+    if [[ "$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null)" == "1" ]]; then health_line ok "IP forwarding is on"
+    else health_line fail "IP forwarding is off: clients have no internet access"; fi
+    
+    if nft list table ip samnet-nat 2>/dev/null | grep -q masquerade; then health_line ok "Firewall NAT rules are loaded"
+    else health_line fail "Firewall NAT rules are missing: clients have no internet access"; fi
+    
+    if [[ "$(db_query 'PRAGMA quick_check;' 2>/dev/null)" == "ok" ]]; then health_line ok "Database is readable"
+    else health_line fail "Database is missing or damaged"; fi
+    
+    # The VPN works without the API, so a missing API is only a warning.
+    if ! docker ps &>/dev/null; then
+        health_line warn "Docker is not running (only needed for the API and Web UI)"
+    elif ! docker ps --format '{{.Names}}' | grep -qx samnet-wg-api; then
+        health_line warn "API container is not running"
+    elif curl -sf --max-time 3 "$(get_api_url)/health/ready" &>/dev/null; then
+        health_line ok "API is running and ready"
     else
-        printf "    ${T_RED}✗${T_RESET} WireGuard interface\n"
+        health_line fail "API container runs but does not answer (docker logs samnet-wg-api)"
     fi
     
-    # Docker
-    if docker ps &>/dev/null; then
-        printf "    ${T_GREEN}✓${T_RESET} Docker daemon\n"
-    else
-        printf "    ${T_RED}✗${T_RESET} Docker daemon\n"
-    fi
-    
-    # API Container
-    if docker ps --format '{{.Names}}' | grep -q samnet-api; then
-        printf "    ${T_GREEN}✓${T_RESET} API container running\n"
-    else
-        printf "    ${T_RED}✗${T_RESET} API container\n"
-    fi
-    
-    # API Health
-    if curl -sf $(get_api_url)/health/live &>/dev/null; then
-        printf "    ${T_GREEN}✓${T_RESET} API responding\n"
-    else
-        printf "    ${T_RED}✗${T_RESET} API not responding\n"
-    fi
-    
-    # Firewall
-    if nft list ruleset &>/dev/null | grep -q "masquerade"; then
-        printf "    ${T_GREEN}✓${T_RESET} Firewall NAT rules\n"
-    else
-        printf "    ${T_YELLOW}⚠${T_RESET} Firewall NAT missing\n"
+    if [[ "$(db_get_config web_ui_enabled 2>/dev/null)" == "true" ]]; then
+        if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx samnet-wg-ui; then health_line ok "Web UI container is running"
+        else health_line warn "Web UI is enabled but its container is not running"; fi
     fi
     
     wait_key
 }
 
-# Advanced Tools Screen
-screen_advanced() {
-    while true; do
-        ui_draw_header_mini "Advanced Tools"
-        
-        menu_option "1" "Repair Wizard" "Fix common issues"
-        menu_option "2" "Rebuild Docker" "No-cache rebuild"
-        menu_option "3" "Reset Database" "Clear all data"
-        menu_option "4" "Export Config" "Backup settings"
-        printf "\n"
-        menu_option "B" "Back" ""
-        
-        ui_draw_footer "[1-4] Select  [B] Back"
-        printf "\n${T_CYAN}❯${T_RESET} "
-        
-        local key=$(read_key)
-        case "$key" in
-            1) run_repair_wizard ;;
-            2) rebuild_docker ; wait_key ;;
-            3) log_warn "Not implemented yet"; wait_key ;;
-            4) log_warn "Not implemented yet"; wait_key ;;
-            b|B|$'\x1b') return ;;
-        esac
-    done
-}
+
 
 # Uninstall Screen
 screen_uninstall() {
     ui_draw_header_mini "Uninstall SamNet-WG"
-    
-    printf "    ${T_RED}${T_BOLD}⚠ WARNING ⚠${T_RESET}\n\n"
-    printf "    This will remove:\n"
-    printf "    ${T_DIM}• Docker containers and images${T_RESET}\n"
-    printf "    ${T_DIM}• WireGuard configuration${T_RESET}\n"
-    printf "    ${T_DIM}• Firewall rules${T_RESET}\n"
-    printf "    ${T_DIM}• Database and all data${T_RESET}\n"
-    printf "    ${T_DIM}• Installed files${T_RESET}\n\n"
-    
-    if ui_confirm "Are you sure you want to uninstall?"; then
-        full_uninstall
-    else
-        log_info "Cancelled."
+    local rc=0
+    full_uninstall || rc=$?
+    # 0 = removed, 2 = removed with leftovers. This program is gone in both cases.
+    if [[ $rc -ne 1 ]]; then
+        wait_key "Press any key to exit..."
+        cleanup_exit $rc
     fi
-    
+    stty -echo 2>/dev/null
+    ui_hide_cursor
     wait_key
 }
 
+draw_main_menu() {
+    local web="" online total off rule os
+    rule="  ${T_GREEN}$(ui_repeat '─' $((TERM_COLS > 84 ? 78 : TERM_COLS - 4)))${T_RESET}"
+    # The large logo only where the whole menu still fits below it.
+    if (( TERM_ROWS >= 30 && TERM_COLS >= 80 )); then
+        printf '%s' "${T_GREEN}${T_BOLD}"
+        printf '%s\n' " ███████╗ █████╗ ███╗   ███╗███╗   ██╗███████╗████████╗   ██╗    ██╗ ██████╗ "
+        printf '%s\n' " ██╔════╝██╔══██╗████╗ ████║████╗  ██║██╔════╝╚══██╔══╝   ██║    ██║██╔════╝ "
+        printf '%s\n' " ███████╗███████║██╔████╔██║██╔██╗ ██║█████╗     ██║      ██║ █╗ ██║██║  ███╗"
+        printf '%s\n' " ╚════██║██╔══██║██║╚██╔╝██║██║╚██╗██║██╔══╝     ██║      ██║███╗██║██║   ██║"
+        printf '%s\n' " ███████║██║  ██║██║ ╚═╝ ██║██║ ╚████║███████╗   ██║      ╚███╔███╔╝╚██████╔╝"
+        printf '%s\n' " ╚══════╝╚═╝  ╚═╝╚═╝     ╚═╝╚═╝  ╚═══╝╚══════╝   ╚═╝       ╚══╝╚══╝  ╚═════╝ "
+        printf '%s' "$T_RESET"
+        printf '%s\n' "  ${T_WHITE}v$SAMNET_VERSION${T_RESET} ${T_GRAY}│${T_RESET} ${T_MUTED}$TAGLINE${T_RESET}"
+    else
+        printf '%s\n' "    ${T_GREEN}${T_BOLD}▸ SAMNET-WG${T_RESET} ${T_GRAY}│${T_RESET} ${T_WHITE}v$SAMNET_VERSION${T_RESET}"
+    fi
+    printf '%s\n' "$rule"
+
+    if [[ ! -f "$WG_CONF" ]]; then
+        status_line "$T_YELLOW" "Not installed" "Choose 2 to set up the VPN server"
+    else
+        read -r online total off < <(scan_peers | awk -F'|' '{ n++; o += ($4 == "ONLINE"); d += ($4 == "DISABLED" || $4 == "OVER LIMIT") } END { print o+0, n+0, d+0 }')
+        if wg_is_up; then status_line "$T_GREEN" "WIREGUARD" "up, $(get_listen_port)/udp   SUBNET: $(get_subnet_cidr)"
+        else status_line "$T_RED" "WIREGUARD" "down   SUBNET: $(get_subnet_cidr)   Try 2, Repair"; fi
+        status_line "$([[ $online -gt 0 ]] && echo "$T_GREEN" || echo "$T_GRAY")" "PEERS" "$total   $online online, $off disabled"
+        if curl -sf --max-time 1 "$(get_api_url)/health/live" &>/dev/null; then
+            [[ "$(db_get_config web_ui_enabled)" == "true" ]] && web="   WEB UI: ${T_CYAN}$(get_ui_url)${T_RESET}"
+            status_line "$T_GREEN" "API" "running$web"
+        elif api_is_deployed; then status_line "$T_RED" "API" "does not answer   Try 5, Logs"
+        else status_line "$T_GRAY" "API" "not installed"; fi
+    fi
+    os=$(sed -n 's/^PRETTY_NAME="\(.*\)"/\1/p' /etc/os-release 2>/dev/null)
+    os="$(hostname 2>/dev/null)  ${os:0:24}  Load $(cut -d' ' -f1 /proc/loadavg 2>/dev/null)  RAM $(get_mem_usage)  Disk $(df -P / 2>/dev/null | awk 'NR==2 {print $5}')"
+    printf '%s\n' "      ${T_MUTED}${os:0:$((TERM_COLS - 7))}${T_RESET}"
+
+    printf '%s\n\n' "$rule"
+    menu_option "1" "STATUS DASHBOARD" "WireGuard, API and who is online"
+    menu_option "2" "INSTALL / REPAIR" "Automatic or guided install, repair"
+    menu_option "3" "PEER MANAGEMENT" "Create, limit, disable, QR codes, backup"
+    menu_option "4" "SECURITY & ACCESS" "Firewall ports and rules, audit log"
+    menu_option "5" "OBSERVABILITY" "Live traffic, health check, logs"
+    menu_option "6" "ADVANCED TOOLS" "Diagnostics, DDNS, Web UI settings"
+    menu_option "7" "DOCS / ABOUT SAMNET" "Version and file locations"
+    menu_option "8" "UNINSTALL" "Remove SamNet-WG, with a backup first"
+    menu_option "9" "CLIENT GUIDE" "Setup iOS, Android, Windows..."
+    printf '\n%s\n' "$rule"
+    printf '%s\n' "    ${T_MUTED}SHORTCUTS${T_RESET}  ${T_CYAN}↑ ↓ Enter${T_RESET} or ${T_CYAN}1-9${T_RESET}  ${T_CYAN}[P]${T_RESET} Command Palette  ${T_CYAN}[?]${T_RESET} Help  ${T_CYAN}[Q]${T_RESET} Quit"
+}
+
 main_menu() {
-    local width=78
-    # Safe line generation without tr (which fails on multibyte chars in some locales)
-    local hline=""
-    for ((i=0; i<width; i++)); do hline="${hline}─"; done
-    
-    local first_run=true
-    local needs_refresh=true
-    local force_clear=false
-    
     while true; do
-        if [[ "$needs_refresh" == "true" ]] || [[ "$first_run" == "true" ]] || [[ "$force_clear" == "true" ]]; then
-            # Hide cursor during redraw to prevent flicker/corruption
-            tput civis
-            
-            if [[ "$first_run" == "true" ]] || [[ "$force_clear" == "true" ]]; then
-                clear
-                force_clear=false
-            else
-                tput cup 0 0
-            fi
-            
-            first_run=false
-            needs_refresh=false
-
-            # Get live system stats
-            local hostname=$(hostname 2>/dev/null || echo "samnet-host")
-            local os_info=$(grep -oP '(?<=^PRETTY_NAME=").*(?=")' /etc/os-release 2>/dev/null | head -c 20 || echo "Linux")
-            local wg_status="DOWN"
-            local wg_iface="wg0"
-            local subnet="Not configured"
-            local peer_count=0
-            local cpu_usage="--"
-            local mem_usage="--"
-            local disk_usage="--"
-            local ddns_status="--"
-            
-            # Peer Count: Single Source of Truth
-            local peer_count=0
-            # Prefer DB count (includes Web UI peers)
-            if [[ -f "$DB_PATH" ]]; then
-                peer_count=$(db_query "SELECT COUNT(*) FROM peers;" 2>/dev/null)
-                # Handle empty return or error
-                [[ -z "$peer_count" ]] && peer_count=0
-            else
-                # Fallback to live WG or files
-                if wg show wg0 &>/dev/null; then
-                     peer_count=$(wg show wg0 | grep -c "peer:")
-                elif [[ -d "$INSTALL_DIR/clients" ]]; then
-                     peer_count=$(find "$INSTALL_DIR/clients" -name "*.conf" 2>/dev/null | wc -l)
-                fi
-            fi
-            
-            # WireGuard Status check
-            if wg show wg0 &>/dev/null; then
-                wg_status="UP"
-                local raw_addr=$(grep "Address" /etc/wireguard/wg0.conf 2>/dev/null | cut -d= -f2 | tr -d ' ' | cut -d, -f1 | head -1)
-                subnet=$(normalize_cidr "$raw_addr")
-            else
-                if [[ -f "/etc/wireguard/wg0.conf" ]]; then
-                    subnet=$(grep "Address" /etc/wireguard/wg0.conf 2>/dev/null | cut -d= -f2 | tr -d ' ' | head -1)
-                else
-                    local db_subnet=$(db_get_config "subnet_cidr")
-                    [[ -n "$db_subnet" ]] && subnet="$db_subnet"
-                fi
-            fi
-            
-            # System resources
-            cpu_usage=$(top -bn1 2>/dev/null | grep "Cpu(s)" | awk '{print int($2)}' || echo "0")%
-            mem_usage=$(free -m 2>/dev/null | awk '/Mem:/ {print $3}' || echo "0")MB
-            disk_usage=$(df -h / 2>/dev/null | awk 'NR==2 {print $5}' || echo "0%")
-            
-            # API/DDNS status
-            if curl -sf --max-time 1 $(get_api_url)/health/live &>/dev/null; then
-                ddns_status="${T_GREEN}HEALTHY${T_RESET}"
-            else
-                ddns_status="${T_DIM}OFFLINE${T_RESET}"
-            fi
-            
-            # Mode
-            local mode="STANDALONE"
-            [[ -f "$INSTALL_DIR/samnet" ]] && mode="MANAGED"
-            
-            # Detect terminal dimensions
-            local term_cols=$(tput cols 2>/dev/null || echo 80)
-            local term_rows=$(tput lines 2>/dev/null || echo 24)
-            
-            # Adapt width to terminal (min 60, max 78)
-            local display_width=$((term_cols - 2))
-            [[ $display_width -gt 78 ]] && display_width=78
-            [[ $display_width -lt 48 ]] && display_width=48
-            
-            # Use ui_repeat for consistency
-            local hline=$(ui_repeat "─" $display_width)
-            
-            # Compact mode for short/narrow terminals
-            local compact_mode=false
-            [[ $term_rows -lt 22 || $term_cols -lt 65 ]] && compact_mode=true
-            
-            # ═══ HEADER ═══
-            echo "${T_GREEN}┌${hline}┐${T_RESET}"
-            
-            # SAMNET-WG Logo - based on terminal HEIGHT
-            printf "${T_GREEN}${T_BOLD}"
-            if [[ $term_rows -ge 20 && $term_cols -ge 65 ]]; then
-                # Normal terminal: full SAMNET-WG block logo (6 lines)
-                printf '%s\n' " ███████╗ █████╗ ███╗   ███╗███╗   ██╗███████╗████████╗   ██╗    ██╗ ██████╗ "
-                printf '%s\n' " ██╔════╝██╔══██╗████╗ ████║████╗  ██║██╔════╝╚══██╔══╝   ██║    ██║██╔════╝ "
-                printf '%s\n' " ███████╗███████║██╔████╔██║██╔██╗ ██║█████╗     ██║      ██║ █╗ ██║██║  ███╗"
-                printf '%s\n' " ╚════██║██╔══██║██║╚██╔╝██║██║╚██╗██║██╔══╝     ██║      ██║███╗██║██║   ██║"
-                printf '%s\n' " ███████║██║  ██║██║ ╚═╝ ██║██║ ╚████║███████╗   ██║      ╚███╔███╔╝╚██████╔╝"
-                printf '%s\n' " ╚══════╝╚═╝  ╚═╝╚═╝     ╚═╝╚═╝  ╚═══╝╚══════╝   ╚═╝       ╚══╝╚══╝  ╚═════╝ "
-            else
-                # Short terminal: compact text banner (3 lines)
-                echo "  ╔═════════════════════════════════════════╗"
-                echo "  ║         S A M N E T  -  W G             ║"
-                echo "  ╚═════════════════════════════════════════╝"
-            fi
-            printf "${T_RESET}"
-            
-            # Author line (skip in compact mode)
-            if [[ "$compact_mode" != "true" ]]; then
-                echo "  ${T_CYAN}By $AUTHOR${T_RESET} | ${T_CYAN}$WEBSITE${T_RESET} | ${T_WHITE}v$SAMNET_VERSION${T_RESET}"
-                echo "  ${T_DIM}$TAGLINE${T_RESET}"
-            fi
-            
-            # Web UI URL
-            local web_display=""
-            if [[ "$(db_get_config web_ui_enabled)" == "true" ]]; then
-                if [[ "$(db_get_config ssl_enabled)" == "true" ]]; then
-                    web_display="${T_CYAN}https://$(db_get_config ssl_domain)${T_RESET}"
-                else
-                    local lan_ip=$(hostname -I 2>/dev/null | awk '{print $1}')
-                    [[ -z "$lan_ip" ]] && lan_ip="127.0.0.1"
-                    web_display="${T_CYAN}http://${lan_ip}${T_RESET}"
-                fi
-            fi
-
-            # ═══ SYSTEM INFO BAR ═══
-            echo "${T_GREEN}├${hline}┤${T_RESET}"
-            
-            if [[ "$compact_mode" == "true" ]]; then
-                # Compact: single line status
-                local wg_color="${T_GREEN}"; [[ "$wg_status" == "DOWN" ]] && wg_color="${T_RED}"
-                echo " ${T_WHITE}WG:${T_RESET}${wg_color}$wg_status${T_RESET} ${T_WHITE}Peers:${T_RESET}$peer_count ${T_WHITE}API:${T_RESET}$ddns_status"
-            else
-                # Full: multi-line status
-                echo " ${T_WHITE}HOST:${T_RESET} $hostname  ${T_WHITE}OS:${T_RESET} $os_info  ${T_WHITE}MODE:${T_RESET} $mode"
-                [[ -n "$web_display" ]] && echo " ${T_WHITE}WEB UI:${T_RESET} $web_display"
-                local wg_color="${T_GREEN}"; [[ "$wg_status" == "DOWN" ]] && wg_color="${T_RED}"
-                echo " ${T_WHITE}WG:${T_RESET} ${wg_color}$wg_iface ($wg_status)${T_RESET}  ${T_WHITE}SUBNET:${T_RESET} $subnet  ${T_WHITE}PEERS:${T_RESET} $peer_count"
-                echo " ${T_WHITE}CPU:${T_RESET} $cpu_usage  ${T_WHITE}RAM:${T_RESET} $mem_usage  ${T_WHITE}DISK:${T_RESET} $disk_usage  ${T_WHITE}API:${T_RESET} $ddns_status"
-            fi
-            
-            # ═══ MENU ═══
-            echo "${T_GREEN}├${hline}┤${T_RESET}"
-            
-            if [[ "$compact_mode" == "true" ]]; then
-                # Compact menu: minimal
-                echo " ${T_CYAN}[1]${T_RESET}Status ${T_CYAN}[2]${T_RESET}Install ${T_CYAN}[3]${T_RESET}Peers ${T_CYAN}[4]${T_RESET}Security"
-                echo " ${T_CYAN}[5]${T_RESET}Observe ${T_CYAN}[6]${T_RESET}Advanced ${T_CYAN}[7]${T_RESET}About ${T_RED}[8]${T_RESET}Uninstall"
-                echo " ${T_CYAN}[9]${T_RESET}Client Guide"
-            else
-                # Full menu with descriptions
-                echo ""
-                echo "  ${T_CYAN}[ 1 ]${T_RESET} ${T_WHITE}${T_BOLD}STATUS DASHBOARD${T_RESET}       ${T_DIM}View system health & live state${T_RESET}"
-                echo "  ${T_CYAN}[ 2 ]${T_RESET} ${T_WHITE}${T_BOLD}INSTALL / REPAIR${T_RESET}       ${T_DIM}Zero-touch install, repair, self-heal${T_RESET}"
-                echo "  ${T_CYAN}[ 3 ]${T_RESET} ${T_WHITE}${T_BOLD}PEER MANAGEMENT${T_RESET}        ${T_DIM}Create, disable, archive WireGuard peers${T_RESET}"
-                echo "  ${T_CYAN}[ 4 ]${T_RESET} ${T_WHITE}${T_BOLD}SECURITY & ACCESS${T_RESET}      ${T_DIM}Users, roles, tokens, audit trail${T_RESET}"
-                echo "  ${T_CYAN}[ 5 ]${T_RESET} ${T_WHITE}${T_BOLD}OBSERVABILITY${T_RESET}          ${T_DIM}Metrics, logs, health, alerts${T_RESET}"
-                echo "  ${T_CYAN}[ 6 ]${T_RESET} ${T_WHITE}${T_BOLD}ADVANCED TOOLS${T_RESET}         ${T_DIM}Dry-run, firewall diff, chaos, offline${T_RESET}"
-                echo "  ${T_CYAN}[ 7 ]${T_RESET} ${T_WHITE}${T_BOLD}DOCS / ABOUT SAMNET${T_RESET}    ${T_DIM}Project info & philosophy${T_RESET}"
-                echo "  ${T_CYAN}[ 8 ]${T_RESET} ${T_RED}${T_BOLD}UNINSTALL${T_RESET}              ${T_DIM}Safe removal (danger-gated)${T_RESET}"
-                echo "  ${T_CYAN}[ 9 ]${T_RESET} ${T_WHITE}CLIENT GUIDE${T_RESET}           ${T_DIM}Setup iOS, Android, Windows...${T_RESET}"
-                echo ""
-            fi
-            
-            # ═══ FOOTER ═══
-            echo "${T_GREEN}├${hline}┤${T_RESET}"
-            if [[ "$compact_mode" == "true" ]]; then
-                echo " ${T_CYAN}[1-9]${T_RESET}Select ${T_CYAN}[P]${T_RESET}Palette ${T_CYAN}[?]${T_RESET}Help ${T_CYAN}[Q]${T_RESET}Quit"
-            else
-                echo "  ${T_DIM}SHORTCUTS:${T_RESET} ${T_CYAN}[1-9]${T_RESET} Select | ${T_CYAN}[P]${T_RESET} Command Palette | ${T_CYAN}[?]${T_RESET} Help"
-                echo "             ${T_CYAN}[B]${T_RESET} Go Back | ${T_CYAN}[Q]${T_RESET} Quit | ${T_CYAN}[R]${T_RESET} Refresh"
-            fi
-            echo "${T_GREEN}└${hline}┘${T_RESET}"
-            tput ed
-            tput cnorm # Show cursor back
-        fi
-        
-        # Read key
-        local c=$(read_key)
-        case "$c" in
-            1) screen_status; force_clear=true ;;
-            2) screen_install; force_clear=true ;;
-            3) screen_peers; force_clear=true ;;
-            4) screen_security; force_clear=true ;;
-            5) screen_observability; force_clear=true ;;
-            6) screen_advanced_v2; force_clear=true ;;
-            7) show_about_screen; force_clear=true ;;
-            8) screen_uninstall; force_clear=true ;;
-            9) screen_client_guide; force_clear=true ;;
-            p|P|/) show_command_palette; needs_refresh=true ;;
-            \?|h|H) show_help_screen; needs_refresh=true ;;
-            r|R) needs_refresh=true ;;
-            b|B) ;; # No back from main
+        ui_menu draw_main_menu
+        case "$KEY" in
+            1) screen_status ;;
+            2) screen_install ;;
+            3) screen_peers ;;
+            4) screen_security ;;
+            5) screen_observability ;;
+            6) screen_advanced_v2 ;;
+            7) show_about_screen ;;
+            8) screen_uninstall ;;
+            9) screen_client_guide ;;
+            p|P|/) show_command_palette ;;
+            \?|h|H) show_help_screen ;;
             [qQ]) cleanup_exit 0 ;;
-            "") needs_refresh=true ;; # Timeout - trigger auto-refresh
-            *) ;; # Ignore invalid input
         esac
     done
 }
@@ -7515,33 +5221,25 @@ main_menu() {
 # 11.5 CLIENT INSTALLATION GUIDE
 # ══════════════════════════════════════════════════════════════════════════════
 
+draw_client_guide() {
+    ui_draw_header_mini "Client Installation Guide"
+    printf "    Select your platform:\n\n"
+    menu_option "1" "iOS (iPhone/iPad)" ""
+    menu_option "2" "Android" ""
+    menu_option "3" "Windows" ""
+    menu_option "4" "macOS" ""
+    menu_option "5" "Linux" ""
+    printf "\n"
+    menu_option "B" "Back" ""
+    ui_menu_footer
+}
+
 screen_client_guide() {
     while true; do
-        ui_clear
-        printf "${T_GREEN}${T_BOLD}"
-        cat << 'GUIDE_BANNER'
-    ╔══════════════════════════════════════════════════════════════════════╗
-    ║                    CLIENT INSTALLATION GUIDE                        ║
-    ╚══════════════════════════════════════════════════════════════════════╝
-GUIDE_BANNER
-        printf "${T_RESET}\n"
-        
-        printf "    ${T_CYAN}${T_BOLD}Select your platform:${T_RESET}\n\n"
-        
-        menu_option "1" "iOS (iPhone/iPad)" ""
-        menu_option "2" "Android" ""
-        menu_option "3" "Windows" ""
-        menu_option "4" "macOS" ""
-        menu_option "5" "Linux" ""
-        menu_option "B" "Back" ""
-        
-        printf "\n${C_CYAN}❯${C_RESET} "
-        local c=$(read_key)
-        
-        case "${c^^}" in
+        ui_menu draw_client_guide
+        case "${KEY^^}" in
             1)
-                ui_clear
-                section "iOS Setup"
+                ui_draw_header_mini "iOS Setup"
                 printf "\n  ${C_BOLD}Step 1: Install WireGuard${C_RESET}\n"
                 printf "  ─────────────────────────\n"
                 printf "  • Open the App Store\n"
@@ -7552,7 +5250,7 @@ GUIDE_BANNER
                 printf "  ─────────────────────────────\n"
                 printf "  • Open WireGuard app\n"
                 printf "  • Tap ${C_CYAN}+${C_RESET} → ${C_WHITE}Create from QR code${C_RESET}\n"
-                printf "  • Scan the QR code shown in Peer Manager\n"
+                printf "  • Scan the QR code from Peer Management > 9\n"
                 printf "  • Give it a name (e.g., \"Home VPN\")\n\n"
                 
                 printf "  ${C_BOLD}Step 3: Connect${C_RESET}\n"
@@ -7563,8 +5261,7 @@ GUIDE_BANNER
                 wait_key
                 ;;
             2)
-                ui_clear
-                section "Android Setup"
+                ui_draw_header_mini "Android Setup"
                 printf "\n  ${C_BOLD}Step 1: Install WireGuard${C_RESET}\n"
                 printf "  ─────────────────────────\n"
                 printf "  • Open Google Play Store\n"
@@ -7575,7 +5272,7 @@ GUIDE_BANNER
                 printf "  ─────────────────────────────\n"
                 printf "  • Open WireGuard app\n"
                 printf "  • Tap ${C_CYAN}+${C_RESET} → ${C_WHITE}Scan from QR code${C_RESET}\n"
-                printf "  • Point camera at QR code from Peer Manager\n"
+                printf "  • Scan the QR code from Peer Management > 9\n"
                 printf "  • Name your tunnel\n\n"
                 
                 printf "  ${C_BOLD}Step 3: Connect${C_RESET}\n"
@@ -7586,8 +5283,7 @@ GUIDE_BANNER
                 wait_key
                 ;;
             3)
-                ui_clear
-                section "Windows Setup"
+                ui_draw_header_mini "Windows Setup"
                 printf "\n  ${C_BOLD}Step 1: Download WireGuard${C_RESET}\n"
                 printf "  ──────────────────────────\n"
                 printf "  • Go to: ${C_CYAN}https://wireguard.com/install/${C_RESET}\n"
@@ -7596,7 +5292,7 @@ GUIDE_BANNER
                 
                 printf "  ${C_BOLD}Step 2: Import Configuration${C_RESET}\n"
                 printf "  ─────────────────────────────\n"
-                printf "  • Download your .conf file from Peer Manager\n"
+                printf "  • Copy your .conf file from the server ($CLIENT_DIR) or the Web UI\n"
                 printf "  • Open WireGuard\n"
                 printf "  • Click ${C_WHITE}Import tunnel(s) from file${C_RESET}\n"
                 printf "  • Select your .conf file\n\n"
@@ -7609,8 +5305,7 @@ GUIDE_BANNER
                 wait_key
                 ;;
             4)
-                ui_clear
-                section "macOS Setup"
+                ui_draw_header_mini "macOS Setup"
                 printf "\n  ${C_BOLD}Step 1: Install WireGuard${C_RESET}\n"
                 printf "  ─────────────────────────\n"
                 printf "  • Open the Mac App Store\n"
@@ -7631,8 +5326,7 @@ GUIDE_BANNER
                 wait_key
                 ;;
             5)
-                ui_clear
-                section "Linux Setup"
+                ui_draw_header_mini "Linux Setup"
                 printf "\n  ${C_BOLD}Step 1: Install WireGuard${C_RESET}\n"
                 printf "  ─────────────────────────\n"
                 printf "  ${C_DIM}Ubuntu/Debian:${C_RESET}\n"
@@ -7655,7 +5349,7 @@ GUIDE_BANNER
                 printf "  • ${C_GREEN}Done!${C_RESET}\n\n"
                 wait_key
                 ;;
-            B|G) return ;;
+            B|$'\x1b') return ;;
             Q) cleanup_exit 0 ;;
         esac
     done
@@ -7670,551 +5364,864 @@ show_help() {
 SamNet-WG - Unified WireGuard Manager
 
 USAGE:
-    samnet [OPTIONS]
+    samnet [OPTION]            Without an option: start the menu
+    samnet COMMAND [ARGS]
+
+COMMANDS:
+    peer list [--json]         List peers with status and usage
+    peer add NAME [--ip X] [SETTINGS]
+                               Create a peer
+    peer set NAME SETTINGS     Change a peer
+    peer show NAME             Print the client config
+    peer qr NAME               Print the client config as QR code
+    peer enable NAME           Allow a peer to connect
+    peer disable NAME          Block a peer, keep its config
+    peer rename NAME NEW       Rename a peer
+    peer rotate NAME           New keys, the device needs the new config
+    peer remove NAME           Delete a peer
+    reconcile                  Bring files, database and WireGuard in step
+    backup [FOLDER]            Write a full backup (default /root/samnet-backups)
+    backup --auto on|off|status [N]
+                               Daily backup, keeps the last N (default 7)
+    restore FILE [--yes]       Restore a backup (--yes: do not ask)
+
+PEER SETTINGS:
+    --days N                   Delete the peer after N days (0 = never)
+    --limit GB                 Block it after this much data (0 = no limit)
+    --monthly, --total         The limit starts again on the 1st, or never
+    --routes LIST              What the device sends through the VPN: all, vpn
+                               or networks (vpn,192.168.1.0/24)
+    --reset-usage              Count its data from 0 again (only "peer set")
 
 OPTIONS:
-    --help, -h          Show help
-    --version           Show version
-    --no-color          Disable colors
-    --zero-touch, -z    Auto-install
-    --interactive, -i   Wizard install
-    --status            Print status (no TUI)
-    --uninstall         Completely remove SamNet-WG
-    --rebuild           Rebuild Docker containers
+    --zero-touch, -z           Install or repair without questions
+    --install                  Same as --zero-touch
+    --interactive, -i          Install with the step-by-step wizard
+    --status                   Print status (exit code 1 if the VPN is down)
+    --reset-password           Set a new random Web UI admin password
+    --rebuild                  Rebuild the API and Web UI containers
+    --update                   Update to the latest version
+    --check-update             Show installed and latest version
+    --check-expiry             Remove expired peers, apply data limits (cron)
+    --uninstall                Remove SamNet-WG
+    --no-color                 Disable colors (put it first)
+    --version                  Show version
+    --help, -h                 Show this help
 
-EXAMPLES:
-    samnet              # Launch TUI
-    samnet --zero-touch # Auto-install
-    samnet --status     # Quick check
-    samnet --uninstall  # Remove everything
-    samnet --rebuild    # Fix Docker issues
+Exit codes: 0 = done, 1 = failed or unknown argument.
 HELP
 }
 
 print_status() {
+    local rc=0
     echo "=== SamNet-WG Status ==="
-    echo "WireGuard:  $(get_wg_status)"
-    echo "Peers:      $(get_peer_count) ($(get_stale_peer_count) stale)"
-    echo "Firewall:   $(get_firewall_backend)"
+    if wg_is_up; then echo "WireGuard:  ONLINE"; else echo "WireGuard:  OFFLINE"; rc=1; fi
+    if [[ -f "$DB_PATH" ]]; then
+        echo "Peers:      $(get_peer_count) ($(get_stale_peer_count) disabled)"
+        echo "Firewall:   $(db_get_config firewall_mode) mode"
+    else
+        echo "Installed:  no"
+    fi
+    return $rc
 }
 
 cleanup_exit() {
-    show_cursor
-    stty echo 2>/dev/null
+    ui_exit_app
     printf "\n${C_DIM}Goodbye!${C_RESET}\n"
     exit "${1:-0}"
 }
 
-# Full uninstall - removes everything
-full_uninstall() {
-    echo ""
-    echo "${T_RED}${T_BOLD}╔════════════════════════════════════════╗${T_RESET}"
-    echo "${T_RED}${T_BOLD}║     ⚠ COMPLETE UNINSTALL WARNING ⚠    ║${T_RESET}"
-    echo "${T_RED}${T_BOLD}╚════════════════════════════════════════╝${T_RESET}"
-    echo ""
-    echo "This will PERMANENTLY remove:"
-    echo "  ${T_RED}•${T_RESET} Docker containers and images (samnet-api)"
-    echo "  ${T_RED}•${T_RESET} WireGuard interface and all keys"
-    echo "  ${T_RED}•${T_RESET} SamNet firewall tables (samnet-filter, samnet-nat)"
-    echo "  ${T_RED}•${T_RESET} Database and ALL peer data"
-    echo "  ${T_RED}•${T_RESET} Installed files (/opt/samnet)"
-    echo "  ${T_RED}•${T_RESET} Credentials file"
-    echo ""
-    echo "  ${T_GREEN}✓${T_RESET} ${T_DIM}Preserved: UFW, Docker rules, honeypot, other nftables${T_RESET}"
-    echo ""
-    echo "${T_YELLOW}This action CANNOT be undone!${T_RESET}"
-    echo ""
-    
-    # Restore terminal for input
-    stty echo 2>/dev/null
-    show_cursor
-    
-    # First confirmation
-    read -r -p "Are you SURE you want to uninstall? (yes/no): " confirm1
-    if [[ "$confirm1" != "yes" ]]; then
-        echo "${T_GREEN}Cancelled.${T_RESET}"
-        return 0
-    fi
-    
-    # Second confirmation - type UNINSTALL
-    echo ""
-    echo "${T_YELLOW}Final confirmation required.${T_RESET}"
-    read -r -p "Type 'UNINSTALL' in capitals to proceed: " confirm2
-    if [[ "$confirm2" != "UNINSTALL" ]]; then
-        echo "${T_GREEN}Cancelled.${T_RESET}"
-        return 0
-    fi
-    
-    echo ""
-    local delete_backups="no"
-    if [[ -d "/root/samnet-backups" ]]; then
-        echo "${T_CYAN}Detected existing backups in /root/samnet-backups${T_RESET}"
-        read -r -p "Delete all backup archives? (yes/no) [default: no]: " db_choice
-        [[ "${db_choice,,}" == "yes" ]] && delete_backups="yes"
-    fi
-    
-
-    
-    local deep_clean="no"
-    if command -v docker &>/dev/null; then
-        echo ""
-        echo "${T_CYAN}Docker Cleanup:${T_RESET}"
-        echo "  We can remove the SamNet-WG database volume and images."
-        read -r -p "Remove Docker volume 'samnet-wg-db'? (yes/no) [default: no]: " dc_choice
-        [[ "${dc_choice,,}" == "yes" ]] && deep_clean="yes"
-    fi
-
-    echo ""
-    echo "${T_CYAN}Starting uninstallation...${T_RESET}"
-    echo ""
-    
-    # Step 1: Docker (Forceful removal)
-    log_info "[1/6] Removing Docker resources..."
-    
-    # Try compose down first if available to clean networks
-    if [[ -f "$INSTALL_DIR/services/docker-compose.yml" ]]; then
-        local compose_cmd=""
-        if command -v docker-compose &>/dev/null; then compose_cmd="docker-compose"; 
-        elif docker compose version &>/dev/null; then compose_cmd="docker compose"; fi
-        
-        if [[ -n "$compose_cmd" ]]; then
-             $compose_cmd -p samnet-wg -f "$INSTALL_DIR/services/docker-compose.yml" down -v --remove-orphans 2>/dev/null && echo "  ✓ Compose down successful"
-        fi
-    fi
-
-    # Force kill and remove API container (samnet-wg specific)
-    if docker ps -a --format '{{.Names}}' | grep -q "^samnet-wg-api$"; then
-        docker rm -f samnet-wg-api >/dev/null 2>&1 && echo "  ✓ Removed samnet-wg-api container"
-    elif docker ps -a --format '{{.Names}}' | grep -q "^samnet-api$"; then
-        # Legacy name fallback
-        docker rm -f samnet-api >/dev/null 2>&1 && echo "  ✓ Removed samnet-api container (legacy)"
-    else
-        echo "  - API container not found"
-    fi
-    
-    # Force kill and remove UI container (samnet-wg specific)
-    if docker ps -a --format '{{.Names}}' | grep -q "^samnet-wg-ui$"; then
-        docker rm -f samnet-wg-ui >/dev/null 2>&1 && echo "  ✓ Removed samnet-wg-ui container"
-    elif docker ps -a --format '{{.Names}}' | grep -q "^samnet-ui$"; then
-        # Legacy name fallback
-        docker rm -f samnet-ui >/dev/null 2>&1 && echo "  ✓ Removed samnet-ui container (legacy)"
-    else
-        echo "  - UI container not found"
-    fi
-    
-    # Remove API image (samnet-wg specific)
-    if docker images samnet-wg/api:latest -q | grep -q .; then
-        docker rmi -f samnet-wg/api:latest >/dev/null 2>&1 && echo "  ✓ Removed samnet-wg/api image"
-    elif docker images samnet/api:latest -q | grep -q .; then
-        # Legacy name fallback
-        docker rmi -f samnet/api:latest >/dev/null 2>&1 && echo "  ✓ Removed samnet/api image (legacy)"
-    fi
-    
-    # Remove UI image (samnet-wg specific)
-    if docker images samnet-wg/ui:latest -q | grep -q .; then
-        docker rmi -f samnet-wg/ui:latest >/dev/null 2>&1 && echo "  ✓ Removed samnet-wg/ui image"
-    elif docker images samnet/ui:latest -q | grep -q .; then
-        # Legacy name fallback
-        docker rmi -f samnet/ui:latest >/dev/null 2>&1 && echo "  ✓ Removed samnet/ui image (legacy)"
-    fi
-    
-    # Prune dangling images - STRICTLY SCOPED to samnet-wg
-    log_info "Cleaning up dangling images (samnet-wg only)..."
-    docker image prune -f --filter "label=project=samnet-wg" >/dev/null 2>&1 && echo "  ✓ Pruned project images"
-    
-    # Docker network cleanup (SCOPED: only samnet network)
-    log_info "Cleaning Docker networks..."
-    docker network rm samnet-grid samnet-wg_default 2>/dev/null && echo "  ✓ Docker networks removed" || echo "  - Network not found"
-    
-    # Targeted Cleanup (Safe)
-    if [[ "$deep_clean" == "yes" ]]; then
-        log_info "Removing SamNet-WG specific volumes..."
-        # Only remove OUR volume
-        docker volume rm samnet-wg-db 2>/dev/null && echo "  ✓ Volume samnet-wg-db removed"
-        
-        # Try to remove legacy volume name if it exists
-        docker volume rm samnet-db 2>/dev/null && echo "  ✓ Volume samnet-db removed (legacy)"
-    fi
-    
-    # Verify Docker cleanup
-    local remaining=""
-    docker ps -a --format '{{.Names}}' | grep -qE "^samnet(-wg)?-api$" && remaining="$remaining api"
-    docker ps -a --format '{{.Names}}' | grep -qE "^samnet(-wg)?-ui$" && remaining="$remaining ui"
-    if [[ -n "$remaining" ]]; then
-        echo "  ${T_RED}⚠ WARNING: Containers still exist:$remaining${T_RESET}"
-    fi
-    
-    # Step 2: WireGuard
-    log_info "[2/8] Stopping WireGuard..."
-    systemctl stop wg-quick@wg0 2>/dev/null && echo "  ✓ Service stopped" || echo "  - Service not running"
-    systemctl disable wg-quick@wg0 2>/dev/null && echo "  ✓ Service disabled" || echo "  - Already disabled"
-    
-    # Step 3: WireGuard config
-    log_info "[3/8] Removing WireGuard configuration..."
-    rm -f /etc/wireguard/wg0.conf && echo "  ✓ Config removed"
-    rm -f /etc/wireguard/privatekey && echo "  ✓ Private key removed"
-    rm -f /etc/wireguard/publickey && echo "  ✓ Public key removed"
-    
-    # Step 4: Firewall
-    log_info "[4/8] Removing firewall rules (created by samnet)..."
-    
-    # Remove VPN routing tables (always safe - these are SamNet namespaced)
-    nft delete table inet samnet-filter 2>/dev/null && echo "  ✓ Removed samnet-filter (VPN rules)" || echo "  - samnet-filter not found"
-    nft delete table ip samnet-nat 2>/dev/null && echo "  ✓ Removed samnet-nat" || echo "  - samnet-nat not found"
-    nft delete table ip6 samnet-nat6 2>/dev/null && echo "  ✓ Removed samnet-nat6" || echo "  - samnet-nat6 not found"
-    
-    # Remove SamNet include line from /etc/nftables.conf (PRESERVE the file itself)
-    if [[ -f /etc/nftables.conf ]]; then
-        if grep -qF 'include "/etc/samnet/samnet.nft"' /etc/nftables.conf; then
-            # Remove the include line and the comment above it
-            sed -i '/# SamNet-WG VPN rules/d' /etc/nftables.conf
-            sed -i '\|include "/etc/samnet/samnet.nft"|d' /etc/nftables.conf
-            # Clean up any resulting blank lines at end of file
-            sed -i -e :a -e '/^\n*$/{$d;N;ba' -e '}' /etc/nftables.conf 2>/dev/null || true
-            echo "  ✓ Removed SamNet include from /etc/nftables.conf (file preserved)"
-        else
-            echo "  - No SamNet include found in /etc/nftables.conf"
-        fi
-    fi
-    
-    # Remove SamNet config directory
-    rm -rf /etc/samnet && echo "  ✓ Removed /etc/samnet directory" || echo "  - /etc/samnet not found"
-    
-    # Ask about user ports table
-    if nft list table inet samnet-ports &>/dev/null; then
-        echo ""
-        echo "  ${T_CYAN}Found custom port rules (samnet-ports table)${T_RESET}"
-        echo "  This contains your manually configured open ports (SSH, HTTP, etc.)"
-        read -r -p "  Delete your custom port rules? (yes/no) [default: no]: " del_ports
-        if [[ "${del_ports,,}" == "yes" ]]; then
-            nft delete table inet samnet-ports 2>/dev/null
-            rm -f /etc/samnet-ports.nft
-            echo "  ✓ Removed samnet-ports (custom port rules)"
-        else
-            echo "  - Preserved samnet-ports (your custom port rules still active)"
-            echo "  ${T_DIM}  Note: You can manage these with: nft list table inet samnet-ports${T_RESET}"
-        fi
-    fi
-    
-    # Clean up iptables rules - ONLY those tagged with "samnet-wg" comment
-    local wan_iface=$(ip route get 8.8.8.8 2>/dev/null | awk '{print $5; exit}')
-    if [[ -n "$wan_iface" ]]; then
-        # Use while loop to remove ALL matching tagged rules (handles duplicates)
-        local removed_forward=false removed_return=false removed_nat=false
-        while iptables -D FORWARD -i wg0 -o "$wan_iface" -j ACCEPT -m comment --comment "samnet-wg" 2>/dev/null; do removed_forward=true; done
-        while iptables -D FORWARD -i "$wan_iface" -o wg0 -m state --state ESTABLISHED,RELATED -j ACCEPT -m comment --comment "samnet-wg" 2>/dev/null; do removed_return=true; done
-        while iptables -t nat -D POSTROUTING -s 10.0.0.0/8 -o "$wan_iface" -j MASQUERADE -m comment --comment "samnet-wg" 2>/dev/null; do removed_nat=true; done
-        
-        [[ "$removed_forward" == true ]] && echo "  ✓ Removed iptables wg0 forward rule (samnet-wg tagged)"
-        [[ "$removed_return" == true ]] && echo "  ✓ Removed iptables wg0 return rule (samnet-wg tagged)"
-        [[ "$removed_nat" == true ]] && echo "  ✓ Removed iptables NAT rule (samnet-wg tagged)"
-        
-        # Persist the changes if netfilter-persistent is available
-        command -v netfilter-persistent &>/dev/null && netfilter-persistent save >/dev/null 2>&1
-    fi
-    
-    # Explicitly state what we DON'T touch
-    echo ""
-    echo "  ${T_DIM}Preserved (not touched by SamNet):${T_RESET}"
-    echo "  ${T_DIM}  • /etc/nftables.conf (only removed SamNet include line)${T_RESET}"
-    echo "  ${T_DIM}  • UFW/iptables rules (only removed samnet-wg tagged rules)${T_RESET}"
-    echo "  ${T_DIM}  • Docker network rules${T_RESET}"
-    echo "  ${T_DIM}  • Other nftables tables (e.g., honeypot)${T_RESET}"
-    echo ""
-
-    
-    # Step 5: Database and data (samnet-wg specific paths)
-    log_info "[5/8] Removing database and data..."
-    rm -rf /var/lib/samnet-wg && echo "  ✓ Data directory removed (/var/lib/samnet-wg)"
-    rm -rf /var/lib/samnet && echo "  ✓ Legacy data directory removed (/var/lib/samnet)" || true
-    rm -f /root/.samnet-wg_initial_credentials && echo "  ✓ Credentials file removed"
-    rm -f /root/.samnet_initial_credentials && echo "  ✓ Legacy credentials removed" || true
-    rm -rf /var/log/samnet-wg && echo "  ✓ Log directory removed"
-    rm -rf /var/log/samnet 2>/dev/null || true
-    
-    # Step 6: Cron jobs (remove ONLY samnet-wg specific patterns, preserve other samnet projects)
-    log_info "[6/8] Removing cron jobs..."
-    if crontab -l &>/dev/null; then
-        # Use precise patterns to avoid removing other samnet project cron jobs
-        crontab -l | grep -v "samnet-wg" | grep -v "/opt/samnet/.*bandwidth_collector" | grep -v "samnet\.sh check_expiry" | crontab -
-        echo "  ✓ Cron jobs removed (samnet-wg only)"
-    fi
-    
-    # Step 7: Installed files
-    log_info "[7/8] Removing installed files..."
-    
-    # Stop and remove WireGuard sync service (if installed)
-    if systemctl is-active --quiet samnet-wg-sync.service 2>/dev/null; then
-        systemctl stop samnet-wg-sync.service >/dev/null 2>&1
-    fi
-    systemctl disable samnet-wg-sync.service >/dev/null 2>&1 || true
-    rm -f /etc/systemd/system/samnet-wg-sync.service && echo "  ✓ WireGuard sync service removed"
-    systemctl daemon-reload >/dev/null 2>&1
-    
-    # Remove trigger file
-    rm -f /etc/wireguard/.reload_trigger
-    
-    rm -f /usr/local/bin/samnet && echo "  ✓ CLI symlink removed"
-    rm -rf "$INSTALL_DIR" && echo "  ✓ Installation directory removed"
-    
-    # Step 8: Temp file cleanup (samnet-wg specific)
-    log_info "[8/8] Cleaning up temporary files..."
-    if [[ "$delete_backups" == "yes" ]]; then
-        rm -rf /root/samnet-backups && echo "  ✓ Backups removed (/root/samnet-backups)"
-    else
-        echo "  - Preserved backups in /root/samnet-backups"
-    fi
-    rm -f /tmp/samnet-wg-*.tmp /tmp/samnet-wg-*.tar.gz 2>/dev/null && echo "  ✓ Temp files removed"
-    rm -f /tmp/samnet-*.tmp /tmp/samnet-*.tar.gz 2>/dev/null || true  # Legacy
-    rm -f /tmp/crontab.tmp /tmp/nftables.backup.* 2>/dev/null
-    
-    echo ""
-    echo "${T_GREEN}${T_BOLD}╔════════════════════════════════════════╗${T_RESET}"
-    echo "${T_GREEN}${T_BOLD}║   ✓ SamNet-WG completely uninstalled!  ║${T_RESET}"
-    echo "${T_GREEN}${T_BOLD}╚════════════════════════════════════════╝${T_RESET}"
-    echo ""
+# Remove the iptables rules that carry our comment, live and in saved rule files.
+remove_tagged_iptables() {
+    local ipt table rule
+    for ipt in iptables ip6tables; do
+        command -v "$ipt" &>/dev/null || continue
+        for table in filter nat; do
+            while IFS= read -r rule; do
+                # Printed by iptables itself, so splitting on spaces is safe here.
+                # shellcheck disable=SC2086
+                $ipt -t "$table" ${rule/#-A/-D} 2>/dev/null
+            done < <($ipt -t "$table" -S 2>/dev/null | grep -E -- '^-A .*--comment "?samnet-wg"?( |$)' | tr -d '"')
+        done
+    done
+    for rule in /etc/iptables/rules.v4 /etc/iptables/rules.v6; do
+        if [[ -f "$rule" ]]; then sed -i -E '/--comment "?samnet-wg"?( |$)/d' "$rule"; fi
+    done
 }
 
-# Rebuild Docker without cache
+# Removes what SamNet-WG created and nothing else. Returns 1 when nothing was done.
+full_uninstall() {
+    local answer ours=false port left=() f
+    if wg_conf_is_ours; then ours=true; fi
+    if [[ "$ours" == false && ! -d /var/lib/samnet-wg && ! -f "$INSTALL_DIR/samnet.sh" && ! -f "$INSTALL_DIR/samnet" ]]; then
+        log_error "SamNet-WG is not installed here. Nothing was removed."
+        return 1
+    fi
+    
+    stty echo 2>/dev/null
+    show_cursor
+    echo ""
+    echo "  ${T_RED}${T_BOLD}This removes SamNet-WG from this server:${T_RESET}"
+    echo "    • all peers, client configs, the database and the server keys"
+    [[ "$ours" == true ]] && echo "    • the WireGuard interface wg0 (every VPN connection ends)"
+    echo "    • the SamNet firewall rules, services, containers and images"
+    echo "    • its files in $INSTALL_DIR, /var/lib/samnet-wg and /etc/samnet"
+    echo "  ${T_GREEN}Not touched:${T_RESET} other firewall rules, other containers, other WireGuard tunnels,"
+    echo "    installed packages, and backups in $BACKUP_DIR"
+    [[ "$ours" == false && -f "$WG_CONF" ]] && echo "    $WG_CONF was not made by SamNet-WG and stays too"
+    echo ""
+    
+    if [[ -f "$DB_PATH" ]]; then
+        read -r -p "  Create a backup first? [Y/n]: " answer || { echo ""; log_info "Cancelled."; return 1; }
+        if [[ "${answer,,}" != n* ]]; then
+            if backup_create; then
+                log_success "Backup: $BACKUP_FILE"
+            else
+                log_error "Backup failed: $BACKUP_ERR"
+                echo "  If you go on, the peers and keys are lost."
+            fi
+        fi
+    fi
+    read -r -p "  Type UNINSTALL to continue: " answer
+    if [[ "$answer" != "UNINSTALL" ]]; then log_info "Cancelled. Nothing was removed."; return 1; fi
+    echo ""
+    
+    # The SSH session may run through this VPN: finish even when it breaks.
+    trap '' HUP
+    port=$(get_listen_port)
+    
+    log_step "Containers and images"
+    if command -v docker &>/dev/null; then
+        # Our images carry the label project=samnet-wg; containers inherit it.
+        docker ps -aq --filter label=project=samnet-wg | xargs -r docker rm -f >/dev/null
+        docker rm -f samnet-wg-api samnet-wg-ui &>/dev/null
+        docker images -q --filter label=project=samnet-wg | sort -u | xargs -r docker rmi -f >/dev/null
+        docker network rm samnet-grid samnet-wg_default &>/dev/null
+        [[ -n "$(docker ps -aq --filter name='^samnet-wg-(api|ui)$')" ]] && left+=("a samnet-wg container")
+    fi
+    
+    log_step "Services and scheduled jobs"
+    for f in samnet-wg-sync.path samnet-wg-sync.service samnet-firewall.service; do
+        systemctl disable --now "$f" &>/dev/null
+        rm -f "/etc/systemd/system/$f"
+    done
+    rm -f /etc/cron.d/samnet-wg /etc/cron.d/samnet-wg-certbot
+    if crontab -l 2>/dev/null | grep -qE '/opt/samnet/|docker restart samnet-wg-ui'; then
+        crontab -l | grep -vE '/opt/samnet/|docker restart samnet-wg-ui' | crontab -
+    fi
+    
+    log_step "WireGuard"
+    if [[ "$ours" == true ]]; then
+        systemctl disable --now wg-quick@wg0 &>/dev/null
+        if wg_is_up; then wg-quick down wg0 &>/dev/null; fi
+        if wg_is_up; then left+=("the running interface wg0"); fi
+        if [[ -f "$WG_CONF.before-samnet" ]]; then
+            # This server had its own wg0 before. Its keys belong to that config.
+            mv -f "$WG_CONF.before-samnet" "$WG_CONF"
+            if [[ -f /etc/wireguard/privatekey.before-samnet ]]; then mv -f /etc/wireguard/privatekey.before-samnet /etc/wireguard/privatekey; fi
+            log_info "Your WireGuard config from before the install is back in $WG_CONF (not started)."
+        else
+            # Only remove the key files when they belong to our config.
+            if [[ "$(tr -d '[:space:]' 2>/dev/null < /etc/wireguard/privatekey)" == "$(conf_get "$WG_CONF" PrivateKey)" ]]; then
+                rm -f /etc/wireguard/privatekey /etc/wireguard/publickey
+            fi
+            rm -f "$WG_CONF"
+        fi
+        rm -f "$WG_CONF.bak"
+    fi
+    rm -f /etc/wireguard/.reload_trigger "$WG_LOCK"
+    
+    log_step "Firewall rules"
+    if [[ -x "$FW_UP_SCRIPT" ]]; then "$FW_UP_SCRIPT" down &>/dev/null; fi
+    if command -v nft &>/dev/null; then
+        for f in "inet samnet-filter" "ip samnet-nat" "ip6 samnet-nat6" "inet samnet-ports"; do
+            # shellcheck disable=SC2086
+            nft delete table $f 2>/dev/null
+        done
+    fi
+    remove_tagged_iptables
+    # Opened by the installer in external mode; only rules with our comment.
+    if command -v ufw &>/dev/null && ufw show added 2>/dev/null | grep -qE "allow $port/udp.*samnet-wg"; then
+        ufw delete allow "$port/udp" &>/dev/null
+    fi
+    # Opened in firewalld by the installer, only when firewalld decides about the ports.
+    if firewall-cmd --state &>/dev/null; then
+        for f in "" --permanent; do
+            # shellcheck disable=SC2086
+            firewall-cmd $f --zone=trusted --remove-interface=wg0 &>/dev/null
+            # shellcheck disable=SC2086
+            firewall-cmd $f --remove-port="$port/udp" &>/dev/null
+        done
+    fi
+    if [[ -f /etc/nftables.conf ]]; then
+        # v1.0.4 and older added an include line there.
+        sed -i -e '/^# SamNet-WG VPN rules/d' -e '\|^include "/etc/samnet/samnet.nft"|d' /etc/nftables.conf
+        if grep -q 'created by SamNet-WG' /etc/nftables.conf && ! grep -qE '^[[:space:]]*[^#[:space:]]' /etc/nftables.conf; then
+            rm -f /etc/nftables.conf
+        fi
+    fi
+    rm -rf /etc/samnet
+    rm -f /etc/samnet-ports.nft /etc/sysctl.d/99-samnet.conf /etc/nftables.conf.samnet.bak /run/samnet-install.lock
+    rm -rf /root/.samnet-snap.*
+    
+    log_step "Certificate and Docker settings"
+    if [[ -d /etc/letsencrypt/live/samnet-wg ]] && command -v certbot &>/dev/null; then
+        certbot delete --non-interactive --cert-name samnet-wg &>/dev/null
+    fi
+    rmdir /var/www/certbot 2>/dev/null
+    # Older installers replaced this file.
+    if [[ "$(tr -d '[:space:]' 2>/dev/null < /etc/docker/daemon.json)" == '{"dns":["8.8.8.8","1.1.1.1"]}' ]]; then
+        if [[ -f /etc/docker/daemon.json.bak ]]; then mv -f /etc/docker/daemon.json.bak /etc/docker/daemon.json
+        else rm -f /etc/docker/daemon.json; fi
+        log_info "Docker's own DNS settings are back after the next: systemctl restart docker"
+    fi
+    
+    log_step "Files"
+    rm -rf /var/lib/samnet-wg /var/log/samnet-wg
+    rm -f "$CRED_FILE" /tmp/samnet-diag-*.tar.gz
+    if [[ "$(readlink /usr/local/bin/samnet 2>/dev/null)" == "$INSTALL_DIR/"* ]]; then rm -f /usr/local/bin/samnet; fi
+    for f in .install.lock .git .github .gitattributes .gitignore LICENSE README.md tui.png docs install.sh samnet samnet.sh samnet.sh.new services tests webui.png clients credentials.txt; do
+        rm -rf "${INSTALL_DIR:?}/$f"
+    done
+    if ! rmdir "$INSTALL_DIR" 2>/dev/null && [[ -d "$INSTALL_DIR" ]]; then
+        log_info "$INSTALL_DIR has other files in it and was kept."
+    fi
+    systemctl daemon-reload &>/dev/null
+    
+    echo ""
+    if [[ ${#left[@]} -gt 0 ]]; then
+        log_error "Not everything could be removed: $(IFS=,; echo "${left[*]}")"
+        return 2
+    fi
+    log_success "SamNet-WG is removed."
+    if [[ -d "$BACKUP_DIR" ]]; then log_info "Backups are kept in $BACKUP_DIR"; fi
+    log_info "The ports of this server are now only protected by your other firewall, if you have one."
+}
+
+# Build the images from scratch, then replace the containers. The old ones keep
+# running until the new images exist.
 rebuild_docker() {
-    log_info "Rebuilding Docker image without cache..."
-    
     if [[ ! -d "$INSTALL_DIR/services" ]]; then
-        log_error "SamNet not installed. Run installer first."
-        exit 1
+        log_error "$INSTALL_DIR/services is missing. Run the installer first: samnet --install"
+        return 1
     fi
-    
-    docker stop samnet-wg-api samnet-api 2>/dev/null || true
-    docker rm samnet-wg-api samnet-api 2>/dev/null || true
-    
-    log_info "Building with --no-cache..."
-    docker build --network=host --no-cache --label project=samnet-wg -t samnet-wg/api:latest "$DIR/services/api"
-    
-    # Ensure bridge network exists
-    if ! docker network ls | grep -q "samnet-grid"; then
-        docker network create samnet-grid >/dev/null
-    fi
-
-    log_info "Starting container..."
-    local api_port=$(db_get_config "api_port")
-    api_port="${api_port:-8766}"
-    
-    # 1. Cleanup old
-    docker rm -f samnet-wg-api samnet-api 2>/dev/null || true
-
-    # 2. Start using bridge network + port mapping
-    if ! docker run -d \
-        --name samnet-wg-api \
-        --network=samnet-grid \
-        -p ${api_port}:${api_port} \
-        --restart=unless-stopped \
-        --cap-add=NET_ADMIN \
-        -v /var/lib/samnet-wg:/var/lib/samnet-wg \
-        -v /etc/wireguard:/etc/wireguard \
-        -v "$DIR/clients":/opt/samnet/clients \
-        -e SAMNET_DB_PATH=/var/lib/samnet-wg/samnet.db \
-        -e PORT=$api_port \
-        -e INSECURE_HTTP=true \
-        -e GIN_MODE=release \
-        samnet-wg/api:latest >/dev/null; then
-        log_error "Failed to start container"
-    fi
-    
-    # Prune dangling (scoped to samnet-wg)
-    docker image prune -f --filter "label=project=samnet-wg" >/dev/null 2>&1
-    
-    log_success "Docker rebuild complete!"
+    build_images --no-cache || return 1
+    start_api_container || return 1
+    if [[ "$(db_get_config web_ui_enabled)" == "true" ]]; then start_ui_container || return 1; fi
+    log_success "The containers were rebuilt."
 }
 
 # ══════════════════════════════════════════════════════════════════════════════
 # 13. MAINTENANCE & BACKUP
 # ══════════════════════════════════════════════════════════════════════════════
 
-screen_maintenance() {
-    while true; do
-        ui_draw_header_mini "Maintenance & Backup"
-        
-        printf "    ${T_CYAN}Manage backups and perform system maintenance.${T_RESET}\n\n"
-        
-        menu_option "1" "Create Full Backup" "Save Configs, Keys, DB & Clients (Preserves QR!)"
-        menu_option "2" "Restore Backup" "Restore from .tar.gz file (No Key Gen needed)"
-        # menu_option "3" "Rotate Server Keys" "Regenerate Server Keypair (Advanced)"
-        # menu_option "4" "Prune Logs" "Clean up old logs"
-        printf "\n"
-        menu_option "B" "Back" ""
-        
-        ui_draw_footer "[1-2] Select  [B] Back"
-        printf "\n${T_CYAN}❯${T_RESET} "
-        
-        local key=$(read_key)
-        case "$key" in
-            1) create_backup_wizard ;;
-            2) restore_backup_wizard ;;
-            b|B|$'\x1b') return ;;
-        esac
+# ─── Backup ───────────────────────────────────────────────────────────────────
+# Archive layout (the API's download has the same one):
+#   wireguard/{wg0.conf,privatekey,publickey}  data/{samnet.db,master.key}
+#   clients/*  firewall/samnet-ports.nft  VERSION
+
+readonly BACKUP_DIR="/root/samnet-backups"
+BACKUP_FILE=""   # archive written by the last backup_create
+BACKUP_ERR=""    # why the last backup or restore step failed
+
+# backup_create [DIR] [NAME_PREFIX]
+backup_create() {
+    BACKUP_ERR="" PEER_ERR=""
+    with_lock _backup_create "${1:-$BACKUP_DIR}" "${2:-samnet-backup}" && return 0
+    BACKUP_ERR="${BACKUP_ERR:-${PEER_ERR:-unknown error}}"
+    return 1
+}
+_backup_create() {
+    local dir="$1" out tmp
+    BACKUP_FILE=""
+    [[ -f "$DB_PATH" ]] || { BACKUP_ERR="There is no database to back up"; return 1; }
+    if ! mkdir -p "$dir" || ! tmp=$(mktemp -d "$dir/.tmp.XXXXXX"); then BACKUP_ERR="Cannot write to $dir"; return 1; fi
+    [[ "$dir" == "$BACKUP_DIR" ]] && chmod 700 "$dir"
+    usage_collect
+    out="$dir/$2-$(date +%Y%m%d-%H%M%S)"
+    while [[ -e "$out.tar.gz" ]]; do out="${out}x"; done
+    if BACKUP_ERR=$(umask 077; _backup_write "$tmp" "$out.tar.gz" 2>&1); then
+        BACKUP_FILE="$out.tar.gz" BACKUP_ERR=""
+    fi
+    rm -rf "${tmp:?}"
+    [[ -n "$BACKUP_FILE" ]]
+}
+
+# Runs in a subshell; prints the reason when it fails.
+_backup_write() {
+    local tmp="$1" out="$2" f
+    mkdir -p "$tmp/s/wireguard" "$tmp/s/data" "$tmp/s/clients" "$tmp/s/firewall" || return 1
+
+    if [[ -f "$WG_CONF" ]]; then cp "$WG_CONF" "$tmp/s/wireguard/wg0.conf" || return 1; fi
+    if [[ -s /etc/wireguard/privatekey ]]; then cp /etc/wireguard/privatekey "$tmp/s/wireguard/privatekey" || return 1
+    else conf_get "$WG_CONF" PrivateKey > "$tmp/s/wireguard/privatekey"; fi
+    [[ -s "$tmp/s/wireguard/privatekey" ]] || { echo "The server's private key is missing"; return 1; }
+    wg pubkey < "$tmp/s/wireguard/privatekey" > "$tmp/s/wireguard/publickey" || return 1
+
+    # sqlite3 makes the copy: a plain cp would miss what is still in the -wal file.
+    sqlite3 -batch -cmd ".timeout 10000" "$DB_PATH" ".backup '$tmp/s/data/samnet.db'" || return 1
+    backup_db_check "$tmp/s/data/samnet.db" || return 1
+    if [[ -f /var/lib/samnet-wg/master.key ]]; then cp /var/lib/samnet-wg/master.key "$tmp/s/data/" || return 1; fi
+
+    for f in "$CLIENT_DIR"/*.conf "$CLIENT_DIR"/*.conf.*; do
+        [[ -f "$f" ]] || continue
+        cp "$f" "$tmp/s/clients/" || return 1
     done
+    if [[ -f /etc/samnet-ports.nft ]]; then cp /etc/samnet-ports.nft "$tmp/s/firewall/" || return 1; fi
+    echo "$SAMNET_VERSION" > "$tmp/s/VERSION" || return 1
+
+    tar -czf "$tmp/a.tar.gz" -C "$tmp/s" . && tar -tzf "$tmp/a.tar.gz" >/dev/null && chmod 600 "$tmp/a.tar.gz" &&
+        mv "$tmp/a.tar.gz" "$out"
+}
+
+# backup_db_check FILE: a complete, healthy SamNet database in one file.
+backup_db_check() {
+    [[ -s "$1" ]] || { echo "The database copy is empty"; return 1; }
+    local r; r=$(sqlite3 -batch "$1" "PRAGMA journal_mode=DELETE; PRAGMA integrity_check; SELECT 'tables' || count(*) FROM sqlite_master WHERE type='table' AND name IN ('peers','system_config');" 2>&1)
+    [[ "$r" == $'delete\nok\ntables2' ]] || { echo "The database is damaged: $(tail -n 1 <<< "$r")"; return 1; }
+}
+
+# ─── Daily backup ─────────────────────────────────────────────────────────────
+# /etc/cron.d/samnet-wg calls "samnet backup --scheduled" once a day.
+
+backup_auto_set() { # true|false [KEEP]
+    [[ -z "${2:-}" ]] || db_set_config backup_keep "$2" || return 1
+    db_set_config backup_auto "$1"
+}
+
+backup_keep() { local n; n=$(db_get_config backup_keep); [[ "$n" =~ ^[1-9][0-9]{0,2}$ ]] || n=7; echo "$n"; }
+
+backup_auto_status() {
+    local last
+    if [[ "$(db_get_config backup_auto)" == "true" ]]; then
+        log_info "Daily backup is on. The last $(backup_keep) are kept in $BACKUP_DIR"
+    else
+        log_info "Daily backup is off"
+    fi
+    last=$(find "$BACKUP_DIR" -maxdepth 1 -name 'auto-*.tar.gz' 2>/dev/null | sort | tail -n 1)
+    [[ -z "$last" ]] || echo "    Newest: $last"
+}
+
+daily_backup_wizard() {
+    ui_draw_header_mini "Daily Backup"
+    backup_auto_status
+    printf "\n    ${T_DIM}Written every night to %s on this server. Copy it to another\n    computer from time to time: a broken disk takes these copies with it.${T_RESET}\n\n" "$BACKUP_DIR"
+    if [[ "$(db_get_config backup_auto)" == "true" ]]; then
+        ui_confirm "Turn it off? Existing files stay." || return
+        backup_auto_set false && log_success "Daily backup is off."
+    else
+        local n
+        n=$(ui_prompt "How many to keep (1-999, Enter = $(backup_keep), q = cancel)")
+        [[ "${n,,}" != q ]] || return
+        if ! [[ "$n" =~ ^([1-9][0-9]{0,2})?$ ]]; then log_error "Enter a number from 1 to 999. Nothing was changed."; wait_key; return; fi
+        backup_auto_set true "$n" && log_success "Daily backup is on."
+    fi
+    wait_key
+}
+
+# Old copies are deleted only after a new one was written, and never those made by hand.
+backup_scheduled() {
+    [[ "$(db_get_config backup_auto)" == "true" ]] || return 0
+    if ! backup_create "$BACKUP_DIR" auto; then
+        log_error "Daily backup failed: $BACKUP_ERR"
+        audit_log "BACKUP_FAILED" "auto" "$BACKUP_ERR"
+        return 1
+    fi
+    local f
+    while IFS= read -r f; do rm -f "${f:?}"; done < <(find "$BACKUP_DIR" -maxdepth 1 -type f -name 'auto-[0-9]*.tar.gz' | sort -r | tail -n +"$(( $(backup_keep) + 1 ))")
 }
 
 create_backup_wizard() {
     ui_draw_header_mini "Create Backup"
     
-    log_info "This will create a comprehensive backup archive containing:"
-    echo "    • WireGuard keys and config (wg0.conf)"
-    echo "    • All client configurations (keys/QR codes)"
-    echo "    • SamNet Database (Metadata, Users, Logs)"
-    echo "    • Firewall Rules"
-    echo ""
-    echo "    ${T_GREEN}Why use this?${T_RESET}"
-    echo "    Restoring this backup later means you will NOT need to regenerate keys"
-    echo "    or rescan QR codes on your phones/laptops. It is a full state save."
+    log_info "The backup contains the server keys, wg0.conf, the database, all client"
+    echo "      configs and the open-port list. After a restore your devices connect"
+    echo "      again without new QR codes."
     echo ""
     
     if ! confirm "Create backup now?"; then return; fi
     
-    local ts=$(date +%Y%m%d-%H%M%S)
-    local backup_dir="/root/samnet-backups"
-    local backup_file="$backup_dir/samnet-backup-$ts.tar.gz"
-    local tmp_dir=$(mktemp -d)
-    
-    mkdir -p "$backup_dir"
-    
-    log_info "Gathering files..."
-    
-    # 1. WireGuard Configs & Keys
-    mkdir -p "$tmp_dir/wireguard"
-    cp /etc/wireguard/wg0.conf "$tmp_dir/wireguard/" 2>/dev/null
-    cp /etc/wireguard/privatekey "$tmp_dir/wireguard/" 2>/dev/null
-    cp /etc/wireguard/publickey "$tmp_dir/wireguard/" 2>/dev/null
-    
-    # 2. Database & internal data
-    mkdir -p "$tmp_dir/data"
-    # Dump sqlite to be safe against corruption during copy
-    if [[ -f "$DB_PATH" ]]; then
-        sqlite3 "$DB_PATH" ".backup '$tmp_dir/data/samnet.db'"
+    if backup_create; then
+        log_success "Backup created: $BACKUP_FILE"
+        echo ""
+        echo "    ${T_YELLOW}It contains private keys. Copy it to another computer and keep it safe.${T_RESET}"
+    else
+        log_error "Backup failed: $BACKUP_ERR"
     fi
-    # Also copy file just in case
-    cp /var/lib/samnet-wg/*.key "$tmp_dir/data/" 2>/dev/null
-    
-    # 3. Client Configs (The critical part for User's request)
-    mkdir -p "$tmp_dir/clients"
-    cp -r "$INSTALL_DIR/clients/"* "$tmp_dir/clients/" 2>/dev/null
-    
-    # 4. Firewall
-    cp /etc/nftables.conf "$tmp_dir/nftables.conf" 2>/dev/null
-    
-    # 5. Metadata
-    echo "$VERSION" > "$tmp_dir/VERSION"
-    date > "$tmp_dir/DATE"
-    
-    log_info "Compressing..."
-    tar -czf "$backup_file" -C "$tmp_dir" .
-    rm -rf "$tmp_dir"
-    
-    log_success "Backup created successfully!"
-    echo "    Path: ${T_BOLD}${T_WHITE}$backup_file${T_RESET}"
-    echo ""
-    echo "    ${T_YELLOW}Keep this file safe! It contains your private keys.${T_RESET}"
     wait_key
+}
+
+# ─── Restore ──────────────────────────────────────────────────────────────────
+
+# restore_open FILE DIR: unpack into DIR/s in the layout above and check everything.
+# Nothing on the system is touched. Prints the reason when it fails.
+restore_open() {
+    local file="$1" dir="$2/s" raw="$2/raw" f key
+    umask 077
+    [[ -f "$file" ]] || { echo "File not found: $file"; return 1; }
+    gzip -t "$file" 2>/dev/null && tar -tzf "$file" &>/dev/null || { echo "The archive is damaged or incomplete"; return 1; }
+    # Links and devices do not belong in a backup and could point outside of it.
+    tar -tvzf "$file" | grep -qv '^[-d]' && { echo "The archive contains links or special files"; return 1; }
+    mkdir -p "$raw" "$dir/wireguard" "$dir/data" "$dir/clients" "$dir/firewall"
+    tar -xzf "$file" -C "$raw" --no-same-owner --no-same-permissions || { echo "The archive could not be unpacked"; return 1; }
+
+    # v1.0.3 and the v1.0.4 Web UI put the files at the top level.
+    for f in samnet.db master.key; do
+        if [[ -f "$raw/data/$f" ]]; then mv "$raw/data/$f" "$dir/data/"
+        elif [[ -f "$raw/$f" ]]; then mv "$raw/$f" "$dir/data/"; fi
+    done
+    for f in wg0.conf privatekey; do
+        if [[ -f "$raw/wireguard/$f" ]]; then mv "$raw/wireguard/$f" "$dir/wireguard/"
+        elif [[ -f "$raw/$f" ]]; then mv "$raw/$f" "$dir/wireguard/"; fi
+    done
+    for f in "$raw"/clients/*.conf "$raw"/clients/*.conf.*; do
+        if [[ -f "$f" ]]; then mv "$f" "$dir/clients/"; fi
+    done
+    if [[ -f "$raw/firewall/samnet-ports.nft" ]]; then mv "$raw/firewall/samnet-ports.nft" "$dir/firewall/"; fi
+
+    [[ -f "$dir/data/samnet.db" ]] || { echo "This is not a SamNet-WG backup (no database in it)"; return 1; }
+    backup_db_check "$dir/data/samnet.db" || return 1
+    if [[ -f "$dir/data/master.key" && $(stat -c %s "$dir/data/master.key") -ne 32 ]]; then
+        echo "The master key in the backup is damaged"; return 1
+    fi
+    # The key that was really in use is the one in wg0.conf.
+    key=$(conf_get "$dir/wireguard/wg0.conf" PrivateKey)
+    [[ -z "$key" ]] && key=$(tr -d '[:space:]' 2>/dev/null < "$dir/wireguard/privatekey")
+    wg pubkey <<< "$key" > "$dir/wireguard/publickey" 2>/dev/null || { echo "The server's private key is missing or damaged"; return 1; }
+    echo "$key" > "$dir/wireguard/privatekey"
+}
+
+# Settings that belong to this machine, not to the backup.
+readonly RESTORE_KEEP_KEYS="firewall_mode wan_ip api_port api_listen web_ui_enabled web_ui_mode ssl_enabled ssl_domain"
+
+restore_stop() {
+    if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx samnet-wg-api; then
+        docker stop -t 20 samnet-wg-api >/dev/null || { BACKUP_ERR="The API container could not be stopped"; return 1; }
+    fi
+    systemctl stop wg-quick@wg0 2>/dev/null
+    if wg_is_up; then wg-quick down wg0 &>/dev/null; fi
+    if wg_is_up; then BACKUP_ERR="WireGuard could not be stopped"; return 1; fi
+}
+
+# restore_save DIR: plain copies of the current state, for the way back.
+# Only valid while the API and WireGuard are stopped.
+restore_save() {
+    local d
+    mkdir -p "$1/data" "$1/wireguard" "$1/clients" && cp -a "$DB_PATH"* /var/lib/samnet-wg/master.key "$1/data/" 2>/dev/null
+    for d in wg0.conf privatekey publickey; do
+        if [[ -f "/etc/wireguard/$d" ]]; then cp -a "/etc/wireguard/$d" "$1/wireguard/" || return 1; fi
+    done
+    if [[ -d "$CLIENT_DIR" ]]; then cp -a "$CLIENT_DIR/." "$1/clients/" || return 1; fi
+    if [[ -f /etc/samnet-ports.nft ]]; then cp -a /etc/samnet-ports.nft "$1/samnet-ports.nft" || return 1; fi
+    [[ ! -f "$DB_PATH" || -f "$1/data/samnet.db" ]]
+}
+
+# restore_put DIR: replace the state files. The folders themselves stay, because
+# the API container has them mounted.
+restore_put() {
+    local src="$1"
+    mkdir -p /var/lib/samnet-wg /etc/wireguard "$CLIENT_DIR" && chmod 700 /var/lib/samnet-wg /etc/wireguard "$CLIENT_DIR" || return 1
+    # Old -wal/-shm files would be replayed over the restored database.
+    rm -f "$DB_PATH" "$DB_PATH-wal" "$DB_PATH-shm" "$DB_PATH-journal"
+    if [[ -f "$src/data/samnet.db" ]]; then cp -a "$src"/data/samnet.db* /var/lib/samnet-wg/ || return 1; fi
+    if [[ -f "$src/data/master.key" ]]; then cp -a "$src/data/master.key" /var/lib/samnet-wg/ || return 1; fi
+    rm -f "$WG_CONF"
+    cp -a "$src/wireguard/." /etc/wireguard/ || return 1
+    rm -f "${CLIENT_DIR:?}"/*.conf "${CLIENT_DIR:?}"/*.conf.*
+    cp -a "$src/clients/." "$CLIENT_DIR/"
+}
+
+# restore_ports FILE: open the ports from the saved list that are not open here.
+# The rules themselves are built on this machine, so its own SSH port stays open.
+restore_ports() {
+    [[ -f "$1" && "$(db_get_config firewall_mode)" == "samnet" ]] || return 0
+    local proto port label
+    while IFS='|' read -r proto port label; do
+        add_firewall_port "$port" "$proto" "$label" >/dev/null || log_warn "Port $port/$proto could not be opened again"
+    done < <(sed -nE 's/^[[:space:]]*(tcp|udp) dport ([0-9]+) accept( comment "([^"]*)")?.*/\1|\2|\4/p' "$1" |
+             awk -F'|' '$3 !~ /^(wireguard-vpn|sshd-port|ssh|web-ui)$/ && !seen[$1 $2]++ { print $1 "|" $2 "|" ($3 == "" ? "restored" : $3) }')
+}
+
+# Load what is on disk and start everything. Fails when the VPN does not come up.
+restore_start() {
+    local want live
+    ensure_db_init && reconcile_db_with_files && write_wg_conf || { BACKUP_ERR="${PEER_ERR:-The restored data could not be loaded}"; return 1; }
+    if declare -F ensure_system_integration >/dev/null; then ensure_system_integration; fi
+    apply_firewall || log_warn "The firewall rules could not be applied. Run: samnet --install"
+    ensure_wg_up || { BACKUP_ERR="WireGuard did not start"; return 1; }
+    want=$(db_query "SELECT count(*) FROM peers WHERE COALESCE(disabled,0)=0;")
+    live=$(wg show wg0 peers 2>/dev/null | grep -c .)
+    if ! wg_is_up || (( live < want )); then BACKUP_ERR="WireGuard started with $live of $want peers"; return 1; fi
+}
+
+restore_start_api() {
+    docker inspect samnet-wg-api &>/dev/null || return 0
+    local i
+    docker start samnet-wg-api >/dev/null 2>&1
+    for (( i = 0; i < 30; i++ )); do
+        if curl -sf --max-time 2 "$(get_api_url)/health/ready" &>/dev/null; then
+            # Peers without a client file get it back now: the API can decrypt their keys.
+            reconcile_db_with_files
+            return 0
+        fi
+        sleep 1
+    done
+    log_warn "The VPN is restored, but the API does not answer. Check: docker logs samnet-wg-api"
+}
+
+# restore_backup FILE: replace the current state. On failure the old state comes back.
+restore_backup() {
+    BACKUP_ERR="" PEER_ERR=""
+    local tmp rc
+    tmp=$(mktemp -d /var/tmp/samnet-restore.XXXXXX) || { BACKUP_ERR="Cannot create a temporary folder"; return 1; }
+    log_step "Checking the archive..."
+    if BACKUP_ERR=$(restore_open "$1" "$tmp" 2>&1); then
+        BACKUP_ERR=""
+        # A lost SSH connection (it may run through this VPN) must not stop the restore half way.
+        ( trap '' HUP INT TERM; with_lock _restore_backup "$tmp" || { log_error "${BACKUP_ERR:-$PEER_ERR}"; exit 1; } )
+        rc=$?
+        [[ $rc -eq 0 ]] && restore_start_api
+    else
+        log_error "$BACKUP_ERR"; log_info "Nothing was changed."
+        rc=1
+    fi
+    rm -rf "${tmp:?}"
+    return $rc
+}
+_restore_backup() {
+    local new="$1/s" old="$1/old" key value err sql="" had_wg=false had_api=false raw
+    if wg_is_up; then had_wg=true; fi
+    if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx samnet-wg-api; then had_api=true; fi
+
+    # Taken over before the change: these describe this machine.
+    if [[ -f "$DB_PATH" ]]; then
+        for key in $RESTORE_KEEP_KEYS; do
+            value=$(db_get_config "$key" 2>/dev/null)
+            [[ -n "$value" ]] && sql+="INSERT OR REPLACE INTO system_config (key,value) VALUES ('$key','$(sanitize_input "$value")');"
+        done
+        if _backup_create "$BACKUP_DIR" "before-restore"; then
+            log_success "Current state saved: $BACKUP_FILE"
+        else
+            log_warn "The current database cannot be backed up normally ($BACKUP_ERR). Saving its files as they are."
+            raw=yes; BACKUP_ERR=""
+        fi
+    fi
+
+    log_step "Stopping the API and WireGuard..."
+    if ! restore_stop || ! ( umask 077; restore_save "$old" ); then
+        err="${BACKUP_ERR:-The current state could not be saved}"
+        [[ "$had_wg" == true ]] && systemctl start wg-quick@wg0 2>/dev/null
+        [[ "$had_api" == true ]] && docker start samnet-wg-api &>/dev/null
+        BACKUP_ERR="$err. Nothing was changed."
+        return 1
+    fi
+    if [[ -n "${raw:-}" ]]; then
+        raw="$BACKUP_DIR/before-restore-raw-$(date +%Y%m%d-%H%M%S).tar.gz"
+        ( umask 077; mkdir -p "$BACKUP_DIR"; tar -czf "$raw" -C "$old" . ) && log_info "Saved: $raw"
+    fi
+
+    log_step "Restoring..."
+    # The subshell keeps a fatal error in there from ending the restore without the way back.
+    err=$(
+        exec 3>&1 >&2
+        if [[ -n "$sql" ]] && ! sqlite3 -batch -bail "$new/data/samnet.db" "BEGIN; $sql COMMIT;"; then echo "The backup's database cannot be written" >&3; exit 1; fi
+        restore_put "$new" || { echo "The files could not be copied" >&3; exit 1; }
+        restore_start || { echo "$BACKUP_ERR" >&3; exit 1; }
+        restore_ports "$new/firewall/samnet-ports.nft"
+    ) && { audit_log "BACKUP_RESTORED" "system"; return 0; }
+
+    log_warn "Restore failed: ${err:-unknown error}"
+    if [[ ! -f "$old/data/samnet.db" ]]; then
+        BACKUP_ERR="There was no earlier installation to go back to. Run: samnet --install"
+        return 1
+    fi
+    log_step "Going back to the previous state..."
+    if ( restore_stop; restore_put "$old" && restore_start ) >&2; then
+        BACKUP_ERR="The backup was not restored. Your previous state is active again."
+    else
+        BACKUP_ERR="The previous state could not be started either. It is saved in $BACKUP_DIR."
+    fi
+    [[ "$had_api" == true ]] && docker start samnet-wg-api &>/dev/null
+    return 1
+}
+
+# restore_report: what the user still has to know after a restore.
+restore_report() {
+    local here there f
+    log_success "Restore complete: $(get_peer_count) peers, WireGuard on UDP port $(get_listen_port)."
+    here=$(get_endpoint_host 2>/dev/null)
+    for f in "$CLIENT_DIR"/*.conf; do
+        [[ -f "$f" ]] && there=$(conf_get "$f" Endpoint) && break
+    done
+    if [[ -n "${there:-}" && "$there" != "$here:$(get_listen_port)" ]]; then
+        log_warn "Your devices dial $there, this server is $here:$(get_listen_port)."
+        echo "      If the server moved, point that name to it or change the Endpoint on each device."
+    fi
 }
 
 restore_backup_wizard() {
     ui_draw_header_mini "Restore Backup"
     
-    echo "    ${T_CYAN}This will restore your system state from a previous backup.${T_RESET}"
-    echo "    ${T_DIM}If the backup contains client files, your existing devices will"
-    echo "    connect immediately without needing new QR codes.${T_RESET}"
+    echo "    This replaces the current peers, keys and settings with those of the backup."
+    echo "    The current state is saved first."
     echo ""
     
-    local backup_dir="/root/samnet-backups"
-    mkdir -p "$backup_dir"
-    
-    local files=("$backup_dir"/*.tar.gz)
-    if [[ ! -e "${files[0]}" ]]; then
-        log_warn "No backups found in $backup_dir"
-        echo "    You can upload a backup file here to restore it."
+    local files=() f idx
+    for f in "$BACKUP_DIR"/*.tar.gz; do [[ -f "$f" ]] && files+=("$f"); done
+    if [[ ${#files[@]} -eq 0 ]]; then
+        log_warn "No backups found in $BACKUP_DIR"
+        echo "    Copy a backup file (.tar.gz) to that folder to restore it."
         wait_key
         return
     fi
     
-    echo "    ${T_CYAN}Select backup to restore:${T_RESET}"
-    local i=1
-    for f in "${files[@]}"; do
-        printf "    ${T_GREEN}[%d]${T_RESET} %s\n" "$i" "$(basename "$f")"
-        ((i++))
+    for idx in "${!files[@]}"; do
+        printf "    ${T_GREEN}[%d]${T_RESET} %s\n" "$((idx + 1))" "$(basename "${files[$idx]}")"
     done
-    
-    local choice=$(ui_prompt "Select #")
-    [[ -z "$choice" ]] && return
-    
-    local idx=$((choice-1))
-    local target_file="${files[$idx]}"
-    
-    if [[ ! -f "$target_file" ]]; then log_error "Invalid selection"; return; fi
+    echo ""
+    idx=$(pick_index "${#files[@]}") || return
     
     echo ""
-    log_warn "${T_RED}WARNING: This will OVERWRITE current configuration!${T_RESET}"
-    if ! confirm "Proceed with restore?"; then return; fi
-    
-    local tmp_dir=$(mktemp -d)
-    log_info "Extracting..."
-    tar -xzf "$target_file" -C "$tmp_dir"
-    
-    # Function to restore safe permissions
-    restore_perms() {
-        chown -R root:root /etc/wireguard
-        chmod 600 /etc/wireguard/wg0.conf /etc/wireguard/privatekey
-        mkdir -p "$INSTALL_DIR/clients"
-        chown -R 1000:1000 "$INSTALL_DIR/clients"
-        chmod 700 "$INSTALL_DIR/clients"
-        mkdir -p "/var/lib/samnet-wg"
-        chown -R 1000:1000 "/var/lib/samnet-wg"
-    }
-
-    log_info "Restoring components..."
-    
-    # Stop services
-    systemctl stop wg-quick@wg0 2>/dev/null
-    
-    # 1. WireGuard
-    if [[ -d "$tmp_dir/wireguard" ]]; then
-        cp "$tmp_dir/wireguard/"* /etc/wireguard/
-    fi
-    
-    # 2. Data/DB
-    if [[ -d "$tmp_dir/data" ]]; then
-        cp "$tmp_dir/data/"* /var/lib/samnet-wg/
-        # Ensure correct ownership for Docker API
-        chown -R 1000:1000 /var/lib/samnet-wg
-    fi
-    
-    # 3. Clients
-    if [[ -d "$tmp_dir/clients" ]]; then
-        mkdir -p "$INSTALL_DIR/clients"
-        cp -r "$tmp_dir/clients/"* "$INSTALL_DIR/clients/"
-    fi
-    
-    # 4. Firewall
-    if [[ -f "$tmp_dir/nftables.conf" ]]; then
-        cp "$tmp_dir/nftables.conf" /etc/nftables.conf
-        nft -f /etc/nftables.conf 2>/dev/null
-    fi
-    
-    restore_perms
-    
-    # Restart Services
-    log_info "Restarting services..."
-    systemctl start wg-quick@wg0
-    docker restart samnet-wg-api 2>/dev/null
-    
-    rm -rf "$tmp_dir"
-    
-    log_success "Restore complete!"
-    echo "    Your peers, keys, and configurations have been restored."
+    log_warn "The VPN stops for a moment. Connected devices reconnect by themselves."
+    if ! confirm "Restore $(basename "${files[$idx]}")?"; then return; fi
+    echo ""
+    if restore_backup "${files[$idx]}"; then restore_report; fi
     wait_key
 }
 
-trap 'cleanup_exit 130' INT
-trap 'cleanup_exit 143' TERM
+draw_maintenance() {
+    ui_draw_header_mini "Maintenance & Backup"
+
+    menu_option "1" "Create Backup" "Keys, database, client configs, open ports"
+    menu_option "2" "Restore Backup" "From a .tar.gz file in $BACKUP_DIR"
+    menu_option "3" "Daily Backup" "$([[ "$(db_get_config backup_auto)" == true ]] && echo "On, keeps the last $(backup_keep)" || echo "Off")"
+    printf "\n"
+    menu_option "B" "Back" ""
+    ui_menu_footer
+}
+
+screen_maintenance() {
+    while true; do
+        ui_menu draw_maintenance
+        case "$KEY" in
+            1) create_backup_wizard ;;
+            2) restore_backup_wizard ;;
+            3) daily_backup_wizard ;;
+            q|Q) cleanup_exit 0 ;;
+            b|B|$'\x1b') return ;;
+        esac
+    done
+}
+
+cli_backup() {
+    case "${1:-}" in
+        --auto) shift; cli_backup_auto "$@"; return ;;
+        --scheduled) cli_ready; backup_scheduled; return ;;
+    esac
+    [[ $# -le 1 && "${1:-}" != -* ]] || { cli_usage "Usage: samnet backup [FOLDER]"; return 1; }
+    cli_ready
+    backup_create "${1:-}" || { log_error "Backup failed: $BACKUP_ERR"; return 1; }
+    log_success "Backup created (contains private keys, keep it safe):" >&2
+    echo "$BACKUP_FILE"
+}
+
+cli_backup_auto() {
+    local keep="${2:-}"
+    [[ "${1:-}" =~ ^(on|off|status)$ && $# -le 2 && "$keep" =~ ^([1-9][0-9]{0,2})?$ ]] || { cli_usage "Usage: samnet backup --auto on|off|status [HOW MANY TO KEEP, 1-999]"; return 1; }
+    cli_ready
+    case "$1" in
+        on)  backup_auto_set true "$keep" || { log_error "The setting was not saved"; return 1; } ;;
+        off) backup_auto_set false "$keep" || { log_error "The setting was not saved"; return 1; } ;;
+    esac
+    backup_auto_status
+}
+
+cli_restore() {
+    local file="" yes=false
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --yes|-y) yes=true ;;
+            -*) cli_usage "Unknown argument: $1"; return 1 ;;
+            *) [[ -z "$file" ]] || { cli_usage "Only one file can be restored"; return 1; }; file="$1" ;;
+        esac
+        shift
+    done
+    [[ -n "$file" ]] || { cli_usage "Usage: samnet restore FILE [--yes]"; return 1; }
+    init_colors; check_root
+    command -v wg &>/dev/null && command -v sqlite3 &>/dev/null || { log_error "Install SamNet-WG first: samnet --install"; return 1; }
+    if [[ "$yes" != true ]]; then
+        ui_confirm "Replace the current peers, keys and settings with $(basename "$file")?" || { log_info "Cancelled. Nothing was changed."; return 1; }
+    fi
+    restore_backup "$file" && restore_report
+}
+
+# ─── Command line: peer, reconcile, backup, restore ──────────────────────────
+
+cli_ready() {
+    init_colors; check_root
+    if [[ ! -f "$DB_PATH" || ! -f "$WG_CONF" ]] || ! command -v wg &>/dev/null; then
+        log_error "SamNet-WG is not installed here. Run: samnet --install"
+        exit 1
+    fi
+    ensure_db_init >&2
+}
+
+cli_usage() { log_error "$1"; echo "    See: samnet --help" >&2; return 1; }
+
+# One row per peer. Handshakes come from the interface, the rest from the database.
+# cli_peer_query SELECT_LIST: runs over columns name, address, public_key, status, rx, tx, limit_gb, limit_period, routes, expires_at, handshake
+cli_peer_query() {
+    local live
+    usage_collect
+    live=$(wg show wg0 latest-handshakes 2>/dev/null | awk '$1 ~ /^[A-Za-z0-9+\/]+=$/ && $2 ~ /^[0-9]+$/ { printf ",(\x27%s\x27,%s)", $1, $2 }')
+    db_query "WITH h(k,t) AS (VALUES('',0)$live),
+        p AS (SELECT name, CASE WHEN instr(allowed_ips,'/')>0 THEN substr(allowed_ips,1,instr(allowed_ips,'/')-1) ELSE allowed_ips END AS address, public_key,
+            CASE WHEN COALESCE(disabled,0)=1 AND disabled_reason='limit' THEN 'OVER LIMIT' WHEN COALESCE(disabled,0)=1 THEN 'DISABLED'
+                 WHEN strftime('%s','now')-COALESCE(h.t,0)<180 THEN 'ONLINE' ELSE 'IDLE' END AS status,
+            COALESCE(total_rx_bytes,0) AS rx, COALESCE(total_tx_bytes,0) AS tx, COALESCE(data_limit_gb,0) AS limit_gb, COALESCE(limit_period,'total') AS limit_period, COALESCE(client_routes,'') AS routes, expires_at, NULLIF(h.t,0) AS handshake
+            FROM peers LEFT JOIN h ON h.k=public_key ORDER BY name)
+        SELECT $1 FROM p;"
+}
+
+cli_peer_list() {
+    local out
+    if [[ "${1:-}" == "--json" ]]; then
+        out=$(cli_peer_query "json_group_array(json_object('name',name,'address',address,'public_key',public_key,'status',status,'rx_bytes',rx,'tx_bytes',tx,'limit_gb',limit_gb,'limit_period',limit_period,'routes',routes,'expires_at',expires_at,'last_handshake',handshake))") || return 1
+        echo "$out"
+        return
+    fi
+    [[ $# -eq 0 ]] || { cli_usage "Unknown argument: $1"; return 1; }
+    out=$(cli_peer_query "name, address, status, printf('%.2f GB',(rx+tx)/1073741824.0), CASE WHEN limit_gb>0 THEN limit_gb||' GB'||CASE WHEN limit_period='monthly' THEN '/mo' ELSE '' END ELSE '-' END, CASE WHEN expires_at>0 THEN datetime(expires_at,'unixepoch','localtime') ELSE '-' END") || return 1
+    { echo "NAME|ADDRESS|STATUS|USED|LIMIT|EXPIRES"; [[ -z "$out" ]] || printf '%s\n' "$out"; } |
+        awk -F'|' '{ printf "%-24s %-16s %-11s %12s %10s  %s\n", $1, $2, $3, $4, $5, $6 }'
+}
+
+# Reads the peer settings into the caller's variables. Unset ones stay empty.
+cli_peer_options() {
+    ip="" days="" limit="" period="" routes="" reset="" # variables of the caller
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --monthly) period=monthly; shift; continue ;;
+            --total) period=total; shift; continue ;;
+            --reset-usage) reset=1; shift; continue ;;
+            --ip|--days|--limit|--routes) [[ -n "${2:-}" ]] || { cli_usage "$1 needs a value"; return 1; } ;;
+            *) cli_usage "Unknown argument: $1"; return 1 ;;
+        esac
+        printf -v "${1#--}" '%s' "$2"
+        shift 2
+    done
+    [[ "$days" =~ ^([0-9]{1,4})?$ ]] && (( 10#${days:-0} <= 3650 )) || { cli_usage "--days must be a whole number from 0 to 3650"; return 1; }
+    [[ "$limit" =~ ^([0-9]{1,6})?$ ]] || { cli_usage "--limit must be a whole number of GB"; return 1; }
+    if [[ -n "$routes" && "$routes" != all ]] && ! normalize_routes "$routes" >/dev/null; then
+        cli_usage "--routes must be all, vpn, or networks like 192.168.1.0/24 with commas between them"; return 1
+    fi
+}
+
+cli_expiry() { if (( 10#${1:-0} > 0 )); then echo $(( $(date +%s) + 10#$1 * 86400 )); else echo 0; fi; }
+
+cli_peer_add() {
+    local name="${1:-}" ip days limit period routes reset
+    [[ -n "$name" && "$name" != -* ]] || { cli_usage "Usage: samnet peer add NAME [--ip X] [SETTINGS]"; return 1; }
+    shift
+    cli_peer_options "$@" || return 1
+    [[ -z "$reset" ]] || { cli_usage "--reset-usage is for: samnet peer set"; return 1; }
+    [[ "$routes" != all ]] || routes=""
+    peer_add_core "$name" "$ip" "$(cli_expiry "$days")" "${limit:-0}" "${period:-total}" "$routes" || { log_error "Peer '$name' was not created: $PEER_ERR"; return 1; }
+    log_success "Peer '$name' created with address $PEER_IP"
+    echo "    Config: $CLIENT_DIR/$name.conf   QR code: samnet peer qr $name"
+}
+
+cli_peer_set() {
+    local name="$1" ip days limit period routes reset rc=0
+    shift
+    [[ $# -gt 0 ]] || { cli_usage "Usage: samnet peer set NAME SETTINGS"; return 1; }
+    cli_peer_options "$@" || return 1
+    [[ -z "$ip" ]] || { cli_usage "The address of a peer cannot be changed"; return 1; }
+    if [[ -n "$limit$period" ]]; then
+        [[ -n "$limit" ]] || limit=$(db_query "SELECT COALESCE(data_limit_gb,0) FROM peers WHERE name='$(sanitize_input "$name")';")
+        peer_set_limit "$name" "$limit" "$period" || rc=1
+    fi
+    if [[ $rc -eq 0 && -n "$reset" ]]; then peer_usage_reset "$name" || rc=1; fi
+    if [[ $rc -eq 0 && -n "$days" ]]; then peer_set_expiry "$name" "$(cli_expiry "$days")" || rc=1; fi
+    if [[ $rc -eq 0 && -n "$routes" ]]; then
+        [[ "$routes" != all ]] || routes=""
+        peer_set_routes "$name" "$routes" || rc=1
+        [[ $rc -ne 0 ]] || log_info "The device needs the new config: samnet peer qr $name"
+    fi
+    [[ $rc -eq 0 ]] || { log_error "Peer '$name' was not changed completely: $PEER_ERR"; return 1; }
+    log_success "Peer '$name' changed"
+}
+
+cli_peer() {
+    local action="${1:-}" name="${2:-}"
+    [[ $# -gt 0 ]] && shift
+    case "$action" in
+        list) cli_ready; cli_peer_list "$@"; return ;;
+        add)  cli_ready; cli_peer_add "$@"; return ;;
+        set|rename) ;;
+        show|qr|enable|disable|remove|rotate) [[ $# -eq 1 ]] || { cli_usage "Usage: samnet peer $action NAME"; return 1; } ;;
+        *) cli_usage "Usage: samnet peer list|add|set|show|qr|enable|disable|rename|rotate|remove"; return 1 ;;
+    esac
+    [[ -n "$name" && "$name" != */* && "$name" != -* ]] || { cli_usage "Usage: samnet peer $action NAME"; return 1; }
+    cli_ready
+    peer_exists "$name" || { log_error "Peer '$name' not found"; return 1; }
+    case "$action" in
+        set) shift; cli_peer_set "$name" "$@" ;;
+        rename)
+            [[ $# -eq 2 ]] || { cli_usage "Usage: samnet peer rename NAME NEW"; return 1; }
+            peer_rename_core "$name" "$2" || { log_error "Peer '$name' was not renamed: $PEER_ERR"; return 1; }
+            log_success "Peer '$name' is now '$2'" ;;
+        rotate)
+            peer_rotate_core "$name" || { log_error "Peer '$name' was not changed: $PEER_ERR"; return 1; }
+            log_success "Peer '$name' has new keys. The device needs the new config: samnet peer qr $name" ;;
+        show|qr)
+            if [[ ! -s "$CLIENT_DIR/$name.conf" ]]; then
+                log_error "The config of '$name' is not stored on this server"
+                return 1
+            fi
+            if [[ "$action" == "show" ]]; then cat "$CLIENT_DIR/$name.conf"
+            else qrencode -t ansiutf8 < "$CLIENT_DIR/$name.conf"; fi ;;
+        enable|disable)
+            local on=1; [[ "$action" == "disable" ]] && on=0
+            peer_set_enabled "$name" "$on" || { log_error "Peer '$name' was not changed: $PEER_ERR"; return 1; }
+            log_success "Peer '$name' ${action}d" ;;
+        remove) remove_peer_core "$name" ;;
+    esac
+}
+
+cli_reconcile() {
+    PEER_ERR=""
+    if reconcile_db_with_files && write_wg_conf && wg_apply; then
+        log_success "Files, database and WireGuard are in step ($(get_peer_count) peers)"
+        wg_is_up || log_warn "WireGuard is not running. Start it with: systemctl start wg-quick@wg0"
+        return 0
+    fi
+    log_error "Reconcile failed: ${PEER_ERR:-unknown error}"
+    return 1
+}
+
+
+# New random password for the Web UI admin. Also lifts a lockout and ends all sessions.
+# "save" also keeps it in CRED_FILE: the output of an unattended install is easily lost.
+reset_admin_password() {
+    local pass
+    if ! docker ps --format '{{.Names}}' 2>/dev/null | grep -qx samnet-wg-api; then
+        log_error "The API container is not running. Try: samnet --rebuild"
+        return 1
+    fi
+    pass=$(openssl rand -base64 48 | tr -dc 'A-Za-z0-9' | cut -c 1-16)
+    if [[ ${#pass} -ne 16 ]] || ! docker exec samnet-wg-api /home/samnet/api -create-admin admin -password "$pass" &>/dev/null; then
+        log_error "The password was not changed. See: docker logs samnet-wg-api"
+        return 1
+    fi
+    rm -f "$CRED_FILE"   # holds the old password
+    if [[ "${1:-}" == "save" ]]; then
+        ( umask 077; printf 'User: admin\nPassword: %s\n' "$pass" > "$CRED_FILE" ) || log_warn "Could not write $CRED_FILE. Note the password now."
+    fi
+    log_success "New Web UI login:"
+    echo "    User:     admin"
+    echo "    Password: $pass"
+}
 
 main() {
     while [[ $# -gt 0 ]]; do
@@ -8222,32 +6229,47 @@ main() {
             --help|-h) show_help; exit 0 ;;
             --version) echo "SamNet v$SAMNET_VERSION"; exit 0 ;;
             --no-color) NOCOLOR=true; shift ;;
-            --zero-touch|-z) init_colors; check_root; ensure_early_dependencies; do_install; exit 0 ;;
-            --interactive|-i) init_colors; check_root; ensure_early_dependencies; INTERACTIVE=true; do_install; exit 0 ;;
-            --status) print_status; exit 0 ;;
-            --uninstall) init_colors; check_root; full_uninstall; exit 0 ;;
-            --rebuild) init_colors; check_root; rebuild_docker; exit 0 ;;
-            --update) init_colors; check_root; do_update; exit 0 ;;
-            --check-update) init_colors; v=$(get_remote_version) && echo "Remote: v$v | Local: v$SAMNET_VERSION" || echo "Failed to check"; exit 0 ;;
-            --init-bandwidth) init_colors; check_root; echo "Bandwidth now managed by API"; exit 0 ;;
-            check_expiry|--check-expiry) init_colors; check_root; check_expiry; check_limits; exit 0 ;;
-            *) echo "Unknown: $1"; exit 1 ;;
+            --zero-touch|-z|--install) init_colors; check_root; ensure_early_dependencies; do_install; exit $? ;;
+            --interactive|-i) init_colors; check_root; ensure_early_dependencies; INTERACTIVE=true; do_install; exit $? ;;
+            --status) init_colors; check_root; print_status; exit $? ;;
+            --uninstall) init_colors; check_root; full_uninstall; exit $? ;;
+            --rebuild) init_colors; check_root; rebuild_docker; exit $? ;;
+            --reset-password) init_colors; check_root; reset_admin_password; exit $? ;;
+            --update) init_colors; check_root; do_update; exit $? ;;
+            --check-update)
+                local v; v=$(get_remote_version)
+                [[ -n "$v" ]] || { echo "Could not read the latest version" >&2; exit 1; }
+                echo "Latest: v$v | Installed: v$SAMNET_VERSION"; exit 0 ;;
+            check_expiry|--check-expiry) cli_ready; check_expiry; check_limits; exit 0 ;;
+            peer) shift; cli_peer "$@"; exit $? ;;
+            reconcile)
+                [[ $# -eq 1 ]] || { cli_usage "Unknown argument: $2"; exit 1; }
+                cli_ready; cli_reconcile; exit $? ;;
+            backup) shift; cli_backup "$@"; exit $? ;;
+            restore) shift; cli_restore "$@"; exit $? ;;
+            *) cli_usage "Unknown argument: $1"; exit 1 ;;
         esac
     done
     
     init_colors
+    if [[ ! -t 0 ]]; then
+        log_error "The menu needs a terminal. For scripts, see: samnet --help"
+        exit 1
+    fi
     check_root
     get_term_size
     
     # Check and install dependencies BEFORE showing the TUI
     ensure_early_dependencies || true
     
-    # Initialize database directory and schema (CRITICAL - prevents "unable to open" errors)
+    # ensure_db_init ends the program on a damaged database, so offer the repair first.
+    if [[ "$(db_health)" == "corrupt" ]]; then
+        log_error "The database is damaged. The VPN keeps running, but peers cannot be managed."
+        run_repair_wizard
+        [[ "$(db_health)" != "corrupt" ]] || exit 1
+    fi
     ensure_db_init || true
     reconcile_db_with_files || true
-    
-    # Auto-init bandwidth tables on first run (Idempotent)
-    # "$INSTALL_DIR/scripts/bandwidth_collector.sh" init 2>/dev/null || true
     
     acquire_session_lock || true
 
@@ -8262,11 +6284,10 @@ main() {
     echo "Checking system status..."
     echo ""
     
-    # WireGuard status
-    if wg show wg0 &>/dev/null; then
-        echo "  ${T_GREEN}●${T_RESET} WireGuard    ${T_GREEN}ONLINE${T_RESET}"
+    if wg_is_up; then
+        echo "  ${T_GREEN}●${T_RESET} WireGuard     ${T_GREEN}ONLINE${T_RESET}"
     else
-        echo "  ${T_RED}●${T_RESET} WireGuard    ${T_DIM}offline${T_RESET}"
+        echo "  ${T_RED}●${T_RESET} WireGuard     ${T_DIM}offline${T_RESET}"
     fi
     
     # Docker status
@@ -8278,7 +6299,7 @@ main() {
     
     # API status
     if docker ps --format '{{.Names}}' 2>/dev/null | grep -qE "samnet(-wg)?-api"; then
-        if curl -sf --max-time 2 $(get_api_url)/health/live &>/dev/null; then
+        if curl -sf --max-time 2 "$(get_api_url)/health/live" &>/dev/null; then
             echo "  ${T_GREEN}●${T_RESET} API          ${T_GREEN}healthy${T_RESET}"
         else
             echo "  ${T_YELLOW}●${T_RESET} API          ${T_YELLOW}starting...${T_RESET}"
@@ -8310,4 +6331,15 @@ main() {
     main_menu
 }
 
-main "$@"
+# Tests source this file to call single functions.
+if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]}" == "$0" ]]; then
+    trap on_exit EXIT
+    trap 'needs_refresh=true; get_term_size' SIGWINCH
+    [[ -t 0 ]] && UI_STTY=$(stty -g 2>/dev/null)
+    if [[ $# -eq 0 && $EUID -eq 0 ]]; then
+        init_colors
+        post_update; rc=$?
+        [[ -n "${SAMNET_POST_UPDATE:-}" ]] && exit $rc
+    fi
+    main "$@"
+fi

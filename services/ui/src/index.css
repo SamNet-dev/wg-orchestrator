@@ -1,5 +1,3 @@
-@import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Inter:wght@400;500;600;700&display=swap');
-
 /* ═══════════════════════════════════════════════════════════════════════════
    SAMNET DESIGN SYSTEM - SOC/SECURITY OPERATIONS AESTHETIC
    ═══════════════════════════════════════════════════════════════════════════
@@ -231,27 +229,6 @@ body {
 .grid {
     display: grid;
     gap: var(--space-4);
-}
-
-.grid-cols-2 {
-    grid-template-columns: repeat(2, 1fr);
-}
-
-.grid-cols-3 {
-    grid-template-columns: repeat(3, 1fr);
-}
-
-.grid-cols-4 {
-    grid-template-columns: repeat(4, 1fr);
-}
-
-@media (max-width: 768px) {
-
-    .grid-cols-2,
-    .grid-cols-3,
-    .grid-cols-4 {
-        grid-template-columns: 1fr;
-    }
 }
 
 /* ─── Card / Panel Component ────────────────────────────────────────────── */
@@ -569,25 +546,6 @@ body {
 .btn-sm {
     padding: var(--space-1) var(--space-3);
     font-size: 0.7rem;
-}
-
-.btn-oauth {
-    background: var(--bg-surface);
-    color: var(--text-primary);
-    border: 1px solid var(--border-default);
-    padding: var(--space-3) var(--space-4);
-    font-weight: 500;
-}
-
-.btn-oauth:hover {
-    background: var(--bg-hover);
-    border-color: var(--border-strong);
-    transform: translateY(-1px);
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
-}
-
-.btn-oauth svg {
-    flex-shrink: 0;
 }
 
 .btn:disabled {
@@ -1598,4 +1556,184 @@ body {
 
 .animate-shake {
     animation: shake 0.5s ease-out;
+}
+
+/* ─── App additions ─────────────────────────────────────────────────────── */
+
+.app-main {
+    padding: 72px 24px 24px;
+}
+
+.navbar-end {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+}
+
+.flex-wrap {
+    flex-wrap: wrap;
+}
+
+.nowrap {
+    white-space: nowrap;
+}
+
+.break-word {
+    overflow-wrap: anywhere;
+}
+
+.py-4 {
+    padding-top: var(--space-4);
+    padding-bottom: var(--space-4);
+}
+
+.py-6 {
+    padding-top: var(--space-6);
+    padding-bottom: var(--space-6);
+}
+
+.mx-auto {
+    margin-left: auto;
+    margin-right: auto;
+}
+
+.limit-cell {
+    min-width: 100px;
+}
+
+/* Old versions allowed 64-character names */
+.peers-table .cell-primary {
+    min-width: 120px;
+    max-width: 280px;
+    overflow-wrap: anywhere;
+}
+
+.input-sm {
+    width: 180px;
+    padding: 6px var(--space-3);
+}
+
+.form-error {
+    color: var(--status-fail);
+    font-size: 0.8rem;
+}
+
+.banner-fail {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    padding: var(--space-3) var(--space-4);
+    border: 1px solid var(--status-fail);
+    border-radius: var(--radius-md);
+    background: var(--status-fail-dim);
+    color: var(--status-fail);
+    font-size: 0.875rem;
+    font-weight: 600;
+}
+
+/* ─── Phone (last, so that it wins over the rules above) ────────────────── */
+
+@media (max-width: 768px) {
+
+    .grid-cols-2,
+    .grid-cols-3 {
+        grid-template-columns: minmax(0, 1fr);
+    }
+
+    .grid-cols-4 {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .col-span-2 {
+        grid-column: auto;
+    }
+
+    .app-main {
+        padding: 72px 12px 24px;
+    }
+
+    .container {
+        padding: 0;
+    }
+
+    .navbar {
+        padding: 0 var(--space-3);
+    }
+
+    .navbar-brand-name {
+        display: none;
+    }
+
+    .navbar-end {
+        gap: var(--space-1);
+    }
+
+    .stat-card,
+    .login-box {
+        padding: var(--space-4);
+    }
+
+    .stat-value {
+        font-size: 1.3rem;
+    }
+
+    /* 16px stops iOS from zooming into a focused field */
+    .input {
+        font-size: 16px;
+    }
+
+    .input-sm {
+        width: 100%;
+    }
+
+    /* One card per peer instead of a table that scrolls sideways */
+    .peers-table,
+    .peers-table tbody,
+    .peers-table tr,
+    .peers-table td {
+        display: block;
+    }
+
+    .peers-table thead {
+        display: none;
+    }
+
+    .peers-table tr {
+        padding: var(--space-3) var(--space-4);
+        border-bottom: 1px solid var(--border-default);
+    }
+
+    .peers-table td {
+        padding: var(--space-1) 0;
+        border: none;
+    }
+
+    .peers-table .cell-primary {
+        max-width: none;
+    }
+
+    .peers-table td[data-label] {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: var(--space-4);
+    }
+
+    .peers-table td[data-label]::before {
+        content: attr(data-label);
+        flex-shrink: 0;
+        font-family: var(--font-sans);
+        font-size: 0.7rem;
+        color: var(--text-muted);
+    }
+
+    .peers-table .btn {
+        padding: var(--space-3);
+    }
+}
+
+@media (max-width: 360px) {
+    .navbar-brand {
+        display: none;
+    }
 }

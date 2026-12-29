@@ -1,53 +1,54 @@
-version: '3.8'
+# Both containers need the host network: the API changes the host's wg0,
+# and the UI reaches the API on 127.0.0.1.
+# The UI is optional: docker compose --profile web up -d
 
 services:
   api:
     build:
       context: ./api
-      dockerfile: Dockerfile
       labels:
         - "project=samnet-wg"
     image: samnet-wg/api:latest
     container_name: samnet-wg-api
     restart: unless-stopped
-    # No ports mapping needed - using network_mode: host
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
     environment:
       - SAMNET_DB_PATH=/var/lib/samnet-wg/samnet.db
       - PORT=${API_PORT:-8766}
-      - GIN_MODE=release
+      - LISTEN_ADDR=${API_LISTEN:-127.0.0.1}
+      # The UI may be plain HTTP on the LAN; over HTTPS the login cookies are still marked Secure
+      - INSECURE_HTTP=true
     volumes:
       - /var/lib/samnet-wg:/var/lib/samnet-wg
       - /etc/wireguard:/etc/wireguard
       - /opt/samnet/clients:/opt/samnet/clients
-    cap_add:
-      - NET_ADMIN
-    network_mode: host # Required for direct wg set access to host WireGuard interface
-    profiles:
-      - web
     healthcheck:
-      test: curl -f "http://localhost:${API_PORT:-8766}/health/ready" || exit 1
-      interval: 10s
+      test: ["CMD-SHELL", "curl -fs http://127.0.0.1:${API_PORT:-8766}/health/ready || exit 1"]
+      interval: 15s
       timeout: 5s
       retries: 5
+      start_period: 30s
 
   ui:
+    profiles:
+      - web
     build:
       context: ./ui
-      dockerfile: Dockerfile
       labels:
         - "project=samnet-wg"
     image: samnet-wg/ui:latest
     container_name: samnet-wg-ui
     restart: unless-stopped
-    ports:
-      - "80:80"
-      - "443:443"
+    network_mode: host
     environment:
       - NGINX_MODE=${SAMNET_UI_MODE:-lan}
+      - API_PORT=${API_PORT:-8766}
+      # LAN mode only. HTTPS mode always uses 80 and 443
+      - UI_PORT=${UI_PORT:-80}
     volumes:
       - /etc/letsencrypt:/etc/letsencrypt:ro
       - /var/www/certbot:/var/www/certbot:ro
-    profiles:
-      - web
     depends_on:
       - api

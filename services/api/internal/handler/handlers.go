@@ -5,14 +5,18 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/exec"
+	"strconv"
 	"sync/atomic"
 	"time"
 
 	"github.com/SamNet-dev/wg-orchestrator/services/api/internal/auth"
+	"github.com/SamNet-dev/wg-orchestrator/services/api/internal/middleware"
 )
 
 // Global metrics counters
@@ -31,8 +35,9 @@ func HealthLive(w http.ResponseWriter, r *http.Request) {
 // HealthReady checks actual backend health before returning 200
 func HealthReady(db *sql.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		// Database is critical - must be accessible
-		if err := db.Ping(); err != nil {
+		// Read a table: Ping alone does not notice a broken database file
+		var users int
+		if err := db.QueryRow("SELECT COUNT(*) FROM users").Scan(&users); err != nil {
 			apiErrors.Add(1)
 			http.Error(w, "DB unavailable", http.StatusServiceUnavailable)
 			return
@@ -55,7 +60,7 @@ type LoginRequest struct {
 	Password string `json:"password"`
 }
 
-// Lockout configuration (can be overridden via env)
+// Lockout configuration per user and client address (can be overridden via env)
 var (
 	MaxFailedAttempts = getEnvInt("MAX_FAILED_ATTEMPTS", 5)
 	LockoutDuration   = getEnvDuration("LOCKOUT_DURATION", 15*time.Minute)
@@ -80,111 +85,115 @@ func getEnvDuration(key string, defaultVal time.Duration) time.Duration {
 	return defaultVal
 }
 
-// GetClientIP extracts real client IP from request, trusting headers for UI display context
-func GetClientIP(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		for i := 0; i < len(xff); i++ {
-			if xff[i] == ',' {
-				return xff[:i]
-			}
-		}
-		return xff
+// maxUsernameLen also keeps junk out of the audit log
+const maxUsernameLen = 64
+
+// audit writes one entry; a failure must not block the user but must be visible
+func audit(db *sql.DB, r *http.Request, userID int, action, target, details string) {
+	_, err := db.Exec("INSERT INTO audit_logs (user_id, action, target, details, ip_address, request_id) VALUES (?, ?, ?, ?, ?, ?)",
+		userID, action, target, details, middleware.GetClientIP(r), middleware.GetRequestID(r))
+	if err != nil {
+		slog.Error("Failed to write audit log", "action", action, "error", err)
 	}
-	if xri := r.Header.Get("X-Real-IP"); xri != "" {
-		return xri
-	}
-	return GetAuditIP(r)
 }
 
-// GetAuditIP strictly uses RemoteAddr for security-critical logging and lockout checks
-func GetAuditIP(r *http.Request) string {
-	addr := r.RemoteAddr
-	for i := len(addr) - 1; i >= 0; i-- {
-		if addr[i] == ':' {
-			return addr[:i]
-		}
+// checkPassword verifies a password under the per-address attempt limit.
+// It answers the request itself and returns false if the password was not accepted.
+func checkPassword(db *sql.DB, w http.ResponseWriter, r *http.Request, username string, verify func() (bool, error), wrongStatus int, wrongText string) bool {
+	key := middleware.ClientKey(r)
+	allowed, err := auth.AttemptAllowed(db, username, key, MaxFailedAttempts, LockoutDuration)
+	if err != nil {
+		apiErrors.Add(1)
+		slog.Error("Failed to count login attempt", "error", err)
+		http.Error(w, "Server error", http.StatusInternalServerError)
+		return false
 	}
-	return addr
+	if !allowed {
+		w.Header().Set("Retry-After", strconv.Itoa(int(LockoutDuration.Seconds())))
+		http.Error(w, fmt.Sprintf("Too many wrong passwords from your address. Try again in %d minutes.", int(LockoutDuration.Minutes())), http.StatusTooManyRequests)
+		return false
+	}
+
+	valid, err := verify()
+	if errors.Is(err, auth.ErrBusy) {
+		auth.RefundAttempt(db, username, key)
+		http.Error(w, "Server is busy. Try again in a moment.", http.StatusServiceUnavailable)
+		return false
+	}
+	if err != nil {
+		slog.Error("Password check failed", "error", err)
+	}
+	if !valid {
+		http.Error(w, wrongText, wrongStatus)
+		return false
+	}
+	if err := auth.ClearAttempts(db, username, key); err != nil {
+		slog.Warn("Failed to clear login attempts", "error", err)
+	}
+	return true
 }
 
 func Login(db *sql.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		clientIP := GetAuditIP(r)
-
 		var req LoginRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Username) > maxUsernameLen {
 			http.Error(w, "Bad Request", http.StatusBadRequest)
 			return
 		}
 
 		var id int
-		var pHash string
-		var role string
-		var failedAttempts int
-		var lockoutUntil sql.NullTime
-
-		err := db.QueryRow("SELECT id, password_hash, role, failed_attempts, lockout_until FROM users WHERE username = ?", req.Username).Scan(&id, &pHash, &role, &failedAttempts, &lockoutUntil)
-
-		// Use constant-time verification to prevent username enumeration
+		var pHash, role string
+		var mustChange bool
+		err := db.QueryRow("SELECT id, password_hash, role, COALESCE(must_change_password, 0) <> 0 FROM users WHERE username = ?",
+			req.Username).Scan(&id, &pHash, &role, &mustChange)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			apiErrors.Add(1)
+			slog.Error("Failed to read user", "error", err)
+			http.Error(w, "Server error", http.StatusInternalServerError)
+			return
+		}
 		userExists := err == nil
-		valid, _ := auth.VerifyPasswordConstantTime(pHash, req.Password, userExists)
 
-		if !userExists {
+		// Known and unknown users take the same path, so the answer does not tell them apart
+		if !checkPassword(db, w, r, req.Username, func() (bool, error) {
+			return auth.VerifyPasswordConstantTime(pHash, req.Password, userExists)
+		}, http.StatusUnauthorized, "Invalid Credentials") {
 			loginFailures.Add(1)
-			// Log failed attempt with IP (for analysis, not blocking)
-			db.Exec("INSERT INTO audit_logs (user_id, action, target, details, ip_address) VALUES (0, 'LOGIN_FAIL', ?, 'User not found', ?)",
-				req.Username, clientIP)
-			http.Error(w, "Invalid Credentials", http.StatusUnauthorized)
+			audit(db, r, id, "LOGIN_FAIL", req.Username, "Login refused")
 			return
 		}
 
-		if lockoutUntil.Valid && lockoutUntil.Time.After(time.Now()) {
-			http.Error(w, "Account locked. Try again later.", http.StatusForbidden)
-			return
-		}
-
-		if !valid {
-			loginFailures.Add(1)
-			failedAttempts++
-
-			db.Exec("INSERT INTO audit_logs (user_id, action, target, details, ip_address) VALUES (?, 'LOGIN_FAIL', ?, 'Wrong password', ?)",
-				id, req.Username, clientIP)
-
-			if failedAttempts >= MaxFailedAttempts {
-				lockout := time.Now().Add(LockoutDuration)
-				db.Exec("UPDATE users SET failed_attempts = ?, lockout_until = ? WHERE id = ?", failedAttempts, lockout, id)
-				http.Error(w, "Too many attempts. Account locked.", http.StatusForbidden)
-			} else {
-				db.Exec("UPDATE users SET failed_attempts = ? WHERE id = ?", failedAttempts, id)
-				http.Error(w, "Invalid Credentials", http.StatusUnauthorized)
+		if req.Password == auth.DefaultPassword && !mustChange {
+			if _, err := db.Exec("UPDATE users SET must_change_password = 1 WHERE id = ?", id); err != nil {
+				apiErrors.Add(1)
+				http.Error(w, "Server error", http.StatusInternalServerError)
+				return
 			}
-			return
+			mustChange = true
 		}
-
-		loginSuccesses.Add(1)
-		db.Exec("UPDATE users SET failed_attempts = 0, lockout_until = NULL WHERE id = ?", id)
-
-		db.Exec("INSERT INTO audit_logs (user_id, action, target, details, ip_address) VALUES (?, 'LOGIN_SUCCESS', ?, 'Login successful', ?)",
-			id, req.Username, clientIP)
 
 		token, err := auth.CreateSession(db, id)
 		if err != nil {
 			apiErrors.Add(1)
-			http.Error(w, "Server Error", http.StatusInternalServerError)
+			slog.Error("Failed to create session", "error", err)
+			http.Error(w, "Server error", http.StatusInternalServerError)
 			return
 		}
+		loginSuccesses.Add(1)
+		audit(db, r, id, "LOGIN_SUCCESS", req.Username, "Login successful")
 
-		// Auto-detect HTTPS for Secure flag
-		isSecure := r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https" || os.Getenv("INSECURE_HTTP") != "true"
+		// Secure only when the browser really uses https: over plain http on the LAN
+		// it would drop the cookie and the login would not stick
+		isSecure := middleware.IsHTTPS(r)
 
 		http.SetCookie(w, &http.Cookie{
-			Name:     "samnet_session",
+			Name:     middleware.SessionCookie,
 			Value:    token,
 			HttpOnly: true,
 			Path:     "/",
 			SameSite: http.SameSiteLaxMode,
 			Secure:   isSecure,
-			MaxAge:   43200, // 12 hours
+			MaxAge:   int(auth.SessionLifetime.Seconds()),
 		})
 
 		// Rotate CSRF token after login (security best practice)
@@ -201,29 +210,104 @@ func Login(db *sql.DB) http.HandlerFunc {
 			MaxAge:   86400, // 24 hours
 		})
 
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]string{"status": "success", "role": role})
+		writeJSON(w, map[string]any{"status": "success", "role": role, "must_change_password": mustChange})
 	}
 }
 
 func Logout(db *sql.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		c, err := r.Cookie("samnet_session")
-		if err == nil {
-			tokenHash := auth.HashToken(c.Value)
-			db.Exec("DELETE FROM sessions WHERE token_hash = ?", tokenHash)
+		// The hash comes from the cookie or the Bearer token, whichever was used
+		if _, err := db.Exec("DELETE FROM sessions WHERE token_hash = ?", middleware.SessionHash(r)); err != nil {
+			apiErrors.Add(1)
+			http.Error(w, "Logout failed. Try again.", http.StatusInternalServerError)
+			return
 		}
 
 		http.SetCookie(w, &http.Cookie{
-			Name:     "samnet_session",
+			Name:     middleware.SessionCookie,
 			Value:    "",
 			Path:     "/",
 			MaxAge:   -1,
 			HttpOnly: true,
 		})
+		writeJSON(w, map[string]string{"status": "logged_out"})
+	}
+}
 
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{"status": "logged_out"}`))
+// ChangePassword replaces the password and ends the user's other sessions
+func ChangePassword(db *sql.DB) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			CurrentPassword string `json:"current_password"`
+			NewPassword     string `json:"new_password"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "Bad Request", http.StatusBadRequest)
+			return
+		}
+		if len(req.NewPassword) < auth.MinPasswordLen {
+			http.Error(w, fmt.Sprintf("Password must be at least %d characters", auth.MinPasswordLen), http.StatusBadRequest)
+			return
+		}
+		if req.NewPassword == req.CurrentPassword || req.NewPassword == auth.DefaultPassword {
+			http.Error(w, "Choose a new password that is different from the old one", http.StatusBadRequest)
+			return
+		}
+
+		userID := middleware.GetUserID(r)
+		var username, storedHash string
+		if err := db.QueryRow("SELECT username, password_hash FROM users WHERE id = ?", userID).Scan(&username, &storedHash); err != nil {
+			http.Error(w, "User not found", http.StatusNotFound)
+			return
+		}
+		if !checkPassword(db, w, r, username, func() (bool, error) {
+			return auth.VerifyPassword(storedHash, req.CurrentPassword)
+		}, http.StatusForbidden, "Current password is incorrect") {
+			return
+		}
+
+		if err := auth.ChangePassword(db, userID, req.NewPassword, middleware.SessionHash(r)); err != nil {
+			apiErrors.Add(1)
+			slog.Error("Failed to change password", "error", err)
+			http.Error(w, "Failed to update password", http.StatusInternalServerError)
+			return
+		}
+		audit(db, r, userID, "PASSWORD_CHANGE", username, "Password changed, other sessions ended")
+		writeJSON(w, map[string]string{"status": "password_updated"})
+	}
+}
+
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(v)
+}
+
+// AuditLogs returns the latest audit entries
+func AuditLogs(db *sql.DB) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		rows, err := db.Query(`
+			SELECT a.created_at, COALESCE(u.username, 'system'), a.action, COALESCE(a.target, ''), COALESCE(a.ip_address, '')
+			FROM audit_logs a
+			LEFT JOIN users u ON a.user_id = u.id
+			ORDER BY a.id DESC LIMIT 20`)
+		if err != nil {
+			http.Error(w, "Failed to read audit log", http.StatusInternalServerError)
+			return
+		}
+		defer rows.Close()
+
+		logs := []map[string]string{}
+		for rows.Next() {
+			var createdAt, username, action, target, ip string
+			if err := rows.Scan(&createdAt, &username, &action, &target, &ip); err != nil {
+				http.Error(w, "Failed to read audit log", http.StatusInternalServerError)
+				return
+			}
+			logs = append(logs, map[string]string{
+				"created_at": createdAt, "username": username, "action": action, "target": target, "ip_address": ip,
+			})
+		}
+		writeJSON(w, logs)
 	}
 }
 
@@ -269,7 +353,7 @@ func Metrics(db *sql.DB) http.HandlerFunc {
 		fmt.Fprintf(w, "samnet_api_errors_total %d\n", apiErrors.Load())
 
 		// Per-Peer Metrics
-		rows, err := db.Query("SELECT name, last_handshake, rx_bytes, tx_bytes FROM peers")
+		rows, err := db.Query("SELECT name, last_handshake, COALESCE(total_rx_bytes, 0), COALESCE(total_tx_bytes, 0) FROM peers")
 		if err == nil {
 			defer rows.Close()
 			for rows.Next() {

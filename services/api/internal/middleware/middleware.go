@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -20,7 +21,17 @@ const (
 	UserIDKey    contextKey = "user_id"
 	UserRoleKey  contextKey = "user_role"
 	RequestIDKey contextKey = "request_id"
+	sessionKey   contextKey = "session_hash"
 )
+
+// SessionCookie is the name of the login cookie
+const SessionCookie = "samnet_session"
+
+// SessionHash returns the stored hash of the session token used for this request
+func SessionHash(r *http.Request) string {
+	hash, _ := r.Context().Value(sessionKey).(string)
+	return hash
+}
 
 // GetUserID retrieves user ID from request context
 func GetUserID(r *http.Request) int {
@@ -61,54 +72,32 @@ func RequestID(next http.Handler) http.Handler {
 		if id == "" {
 			id = generateRequestID()
 		}
-		
+
 		// Add to response headers for client correlation
 		w.Header().Set("X-Request-ID", id)
-		
+
 		ctx := context.WithValue(r.Context(), RequestIDKey, id)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
-}
-
-// GetClientIP extracts real client IP from request (for logging)
-func getClientIP(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		for i := 0; i < len(xff); i++ {
-			if xff[i] == ',' {
-				return xff[:i]
-			}
-		}
-		return xff
-	}
-	if xri := r.Header.Get("X-Real-IP"); xri != "" {
-		return xri
-	}
-	addr := r.RemoteAddr
-	for i := len(addr) - 1; i >= 0; i-- {
-		if addr[i] == ':' {
-			return addr[:i]
-		}
-	}
-	return addr
 }
 
 // Logger middleware with structured logging including User-Agent
 func Logger(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
-		
+
 		rw := &responseWriter{ResponseWriter: w, statusCode: http.StatusOK}
 		next.ServeHTTP(rw, r)
-		
+
 		duration := time.Since(start)
-		
+
 		slog.Info("request",
 			"request_id", GetRequestID(r),
 			"method", r.Method,
 			"path", r.URL.Path,
 			"status", rw.statusCode,
 			"duration_ms", duration.Milliseconds(),
-			"ip", getClientIP(r),
+			"ip", GetClientIP(r),
 			"user_agent", r.Header.Get("User-Agent"),
 			"user_id", GetUserID(r),
 		)
@@ -125,20 +114,21 @@ func (rw *responseWriter) WriteHeader(code int) {
 	rw.ResponseWriter.WriteHeader(code)
 }
 
+// Unwrap lets http.ResponseController reach the connection (used for long downloads)
+func (rw *responseWriter) Unwrap() http.ResponseWriter { return rw.ResponseWriter }
+
+func sessionToken(r *http.Request) string {
+	if cookie, err := r.Cookie(SessionCookie); err == nil {
+		return cookie.Value
+	}
+	token, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	return token
+}
+
 // Auth middleware validates session and propagates user context
 func Auth(db *sql.DB, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var token string
-		cookie, err := r.Cookie("samnet_session")
-		if err == nil {
-			token = cookie.Value
-		} else {
-			authHeader := r.Header.Get("Authorization")
-			if strings.HasPrefix(authHeader, "Bearer ") {
-				token = strings.TrimPrefix(authHeader, "Bearer ")
-			}
-		}
-
+		token := sessionToken(r)
 		if token == "" {
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)
 			return
@@ -148,21 +138,27 @@ func Auth(db *sql.DB, next http.Handler) http.Handler {
 
 		var userID int
 		var role string
-		err = db.QueryRow(`
-			SELECT s.user_id, u.role 
+		var mustChange bool
+		err := db.QueryRow(`
+			SELECT s.user_id, u.role, COALESCE(u.must_change_password, 0) <> 0
 			FROM sessions s 
 			JOIN users u ON s.user_id = u.id 
 			WHERE s.token_hash = ? AND s.expires_at > CURRENT_TIMESTAMP`,
-			tokenHash).Scan(&userID, &role)
+			tokenHash).Scan(&userID, &role, &mustChange)
 		if err != nil {
 			http.Error(w, "Unauthorized (Invalid/Expired)", http.StatusUnauthorized)
 			return
 		}
 
-
+		// Until the default password is replaced, only changing it and leaving work
+		if mustChange && r.URL.Path != "/users/password" && r.URL.Path != "/logout" {
+			http.Error(w, "password_change_required", http.StatusForbidden)
+			return
+		}
 
 		ctx := context.WithValue(r.Context(), UserIDKey, userID)
 		ctx = context.WithValue(ctx, UserRoleKey, role)
+		ctx = context.WithValue(ctx, sessionKey, tokenHash)
 
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
@@ -192,24 +188,80 @@ func SecurityHeaders(next http.Handler) http.Handler {
 	})
 }
 
-// LocalhostOnly middleware restricts access to localhost (127.0.0.1) only
-// This is used for the internal CLI API that bypasses authentication.
-// It strictly checks RemoteAddr to prevent X-Forwarded-For spoofing.
-func LocalhostOnly(next http.Handler) http.Handler {
+// LocalOrAdmin allows a program on this host (monitoring, CLI) or a logged-in admin.
+// Anything that came through the proxy has a proxy header and needs the login.
+func LocalOrAdmin(db *sql.DB, next http.Handler) http.Handler {
+	admin := Auth(db, RequireAdmin(next))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		host := r.RemoteAddr
-		// Strip port if present
-		if i := strings.LastIndex(host, ":"); i != -1 {
-			host = host[:i]
-		}
-		
-		// Allow localhost access (IPv4 and IPv6)
-		if host == "127.0.0.1" || host == "::1" || host == "localhost" {
+		if isLoopbackPeer(r) && !isProxied(r) {
 			next.ServeHTTP(w, r)
 			return
 		}
-		
-		slog.Warn("Internal API access denied (Spoof Attempt?)", "remote_addr", r.RemoteAddr, "path", r.URL.Path)
-		http.Error(w, "Forbidden - localhost only", http.StatusForbidden)
+		admin.ServeHTTP(w, r)
 	})
+}
+
+// MaxBody limits request bodies; no request to this API needs more
+func MaxBody(limit int64, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Body = http.MaxBytesReader(w, r.Body, limit)
+		next.ServeHTTP(w, r)
+	})
+}
+
+// JSONErrors turns plain text errors (http.Error, and the router's 404/405) into
+// {"error": "..."}, so clients can always read them the same way.
+func JSONErrors(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		jw := &jsonErrorWriter{ResponseWriter: w}
+		next.ServeHTTP(jw, r)
+		jw.finish()
+	})
+}
+
+type jsonErrorWriter struct {
+	http.ResponseWriter
+	wrote   bool
+	isError bool // a plain text error is being collected in text
+	status  int
+	text    strings.Builder
+}
+
+func (w *jsonErrorWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *jsonErrorWriter) WriteHeader(code int) {
+	if w.wrote {
+		return
+	}
+	w.wrote = true
+	contentType := w.Header().Get("Content-Type")
+	if code >= 400 && (contentType == "" || strings.HasPrefix(contentType, "text/plain")) {
+		w.isError, w.status = true, code
+		return
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *jsonErrorWriter) Write(b []byte) (int, error) {
+	if !w.wrote {
+		w.WriteHeader(http.StatusOK)
+	}
+	if w.isError {
+		return w.text.Write(b)
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+func (w *jsonErrorWriter) finish() {
+	if !w.isError {
+		return
+	}
+	message := strings.TrimSpace(w.text.String())
+	if message == "" {
+		message = http.StatusText(w.status)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Del("Content-Length")
+	w.ResponseWriter.WriteHeader(w.status)
+	json.NewEncoder(w.ResponseWriter).Encode(map[string]string{"error": message})
 }

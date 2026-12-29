@@ -1,40 +1,32 @@
-# State Machine & Rollback Strategy
+# Install, Repair and Rollback
 
-## Installer State Machine
+`install.sh` only downloads the program to `/opt/samnet` and starts `samnet.sh`. The installation itself is done by `samnet.sh`.
 
-The installer (`install.sh`) operates as a finite state machine to ensure deterministic outcomes.
+## install.sh
+1.  Check root rights and the Linux distribution. It stops on an unsupported one.
+2.  Install `git` and `curl` if they are missing.
+3.  Download into a temporary folder and check it. The old program is replaced only after that.
+4.  Start the menu, or the automatic install with `--zero-touch`.
 
-### States
-1.  **INIT**: Startup. Validating environment (Preflight).
-    - *Transition*: Success -> **PLANNING** | Failure -> **EXIT(1)**
-2.  **PLANNING**: Calculating required changes (Subnets, Ports).
-    - *Transition*: Zero-Touch -> **APPLYING** | Interactive -> **USER_INPUT**
-3.  **USER_INPUT** (Interactive Mode): Gathering configuration.
-    - *Transition*: Done -> **APPLYING** | Abort -> **EXIT(0)**
-4.  **APPLYING**: Executing changes.
-    - *Action*: Create Backup.
-    - *Transition*: Success -> **VERIFYING** | Failure -> **ROLLBACK**
-5.  **ROLLBACK**: Restoring previous state from backup.
-    - *Transition*: Done -> **EXIT(ERR)**
-6.  **VERIFYING**: Running self-tests (Ping, Port Check).
-    - *Transition*: Success -> **DONE** | Failure -> **WARNING/ROLLBACK**
-7.  **DONE**: Final stats and receipt generation.
+## samnet.sh --install
+1.  **Read what is there.** Existing settings stay; only empty ones get a default. A hand-made `wg0.conf` is saved as `wg0.conf.before-samnet` and adopted with its peers.
+2.  **Install packages.**
+3.  **Start the VPN**: server keys, `wg0.conf`, firewall, WireGuard.
+4.  **Start the API**, and the Web UI if it is turned on.
+5.  **Create the admin login**, only if there is no user yet.
 
-## Rollback Strategy (Safety-First)
+Running it again is safe and repairs what is missing.
 
-### Principles
-- **Atomic Operations**: DB transactions for state.
-- **Snapshot-Before-Write**: Critical directories referenced are backed up before modification.
-- **Verify-Then-Commit**: Configs are generated to temp files and validated (`nft -c`, `wg-quick strip`) before moving to production paths.
+## If something fails
+- **VPN fails**: the exit code is not 0.
+- **API or Web UI fails**: the VPN keeps running, and a warning shows what failed. Fix the cause and run `sudo samnet --rebuild`.
 
-### Rollback Process
-1.  **Trigger**: Any fatal error during `APPLYING` or `VERIFYING`.
-2.  **Scope**:
-    - `/etc/wireguard/wg0.conf` -> Restore `wg0.conf.bak`.
-    - `/var/lib/samnet-wg/` -> Restore DB backup.
-    - `nftables` -> Reload previous handle/ruleset.
-3.  **Notification**: Inform user of failure and restoration status.
+## Restore
+1.  Check the archive: complete, no unexpected files, database readable, keys valid. Nothing has changed until here.
+2.  Save the current state as `/root/samnet-backups/before-restore-*`. If that fails, stop.
+3.  Stop the API and WireGuard, replace the files, start both.
+4.  If step 3 fails, put the saved state back.
 
-### File Safety
-- **Idempotency**: Retrying a failed install resumes or repairs purely based on declared state.
-- **Cleanup**: Temp files (`/tmp/samnet-wg-*`) are securely wiped on exit (trap handler).
+## Files
+- `wg0.conf`, client configs and firewall rules are written to a temporary file and then renamed, so a crash does not leave half a file.
+- All programs that change peers use the lock `/etc/wireguard/.samnet.lock`.

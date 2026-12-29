@@ -12,7 +12,7 @@
 ║                      Z E R O - T O U C H   W I R E G U A R D                          ║
 ║                        V P N   O R C H E S T R A T O R                                ║
 ║                                                                                       ║
-║                             [ v1.0.4 - samnet-wg ]                                    ║
+║                             [ v1.1.0 - samnet-wg ]                                    ║
 ║                                                                                       ║
 ╚═══════════════════════════════════════════════════════════════════════════════════════╝
 </pre>
@@ -20,7 +20,7 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/version-1.0.4-blue.svg)](https://github.com/SamNet-dev/wg-orchestrator)
+[![Version](https://img.shields.io/badge/version-1.1.0-blue.svg)](https://github.com/SamNet-dev/wg-orchestrator)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Linux-orange.svg)]()
 [![WireGuard](https://img.shields.io/badge/WireGuard-Enabled-purple.svg)]()
@@ -45,13 +45,14 @@
 
 ## ❓ What is it?
 
-**SamNet-WG** is a complete, enterprise-grade WireGuard VPN management solution that transforms any Linux server into a secure VPN appliance in under 5 minutes.
+**SamNet-WG** turns a Linux server into a WireGuard VPN server and manages its clients (peers).
 
-It features a unique **Dual-Control Plane** architecture:
-1.  **High-Performance TUI**: A beautiful, flicker-free terminal interface for zero-latency management.
-2.  **Modern Web Dashboard**: A synced, React-based web UI for remote administration.
+You can manage it in three ways, and all of them work on the same data:
+1.  **Terminal menu**: `sudo samnet`
+2.  **Command line**: `sudo samnet peer add phone`, for scripts
+3.  **Web page** (optional): a React dashboard for your browser
 
-Unlike standard scripts, SamNet-WG includes a **bi-directional sync engine**, ensuring that changes made in the terminal (CLI) are instantly reflected in the API/Web UI, and vice versa.
+A peer that you add in one place shows up in the others. The menu and the command line keep working when the API is down.
 
 ---
 
@@ -59,6 +60,10 @@ Unlike standard scripts, SamNet-WG includes a **bi-directional sync engine**, en
 
 <div align="center">
 
+### 🖥️ Terminal menu
+*The main menu, and the page of one peer*
+
+![SamNet-WG terminal menu](tui.png)
 
 ---
 
@@ -73,28 +78,121 @@ Unlike standard scripts, SamNet-WG includes a **bi-directional sync engine**, en
 
 ## ✨ Features
 
-### 🛡️ Security First
-- **Zero-Trust Architecture**: Strict IP validation and "Ghost Peer" prevention.
-- **Scoped Uninstall**: Only `project=samnet-wg` labeled containers/images are removed.
-- **Non-Root Services**: API and UI run as unprivileged users in Docker.
+### 👥 Peers
+- **QR codes** in the terminal and in the browser.
+- **Temporary peers**: deleted automatically after the number of days you set. You can change or remove the date later.
+- **Data limits**, in total or per month: a peer is blocked when it reaches the limit. A monthly limit starts again on the 1st.
+- **Split tunnel**: choose per peer what goes through the VPN: everything, only the VPN network, or the networks you name.
+- **Disable, rename, rotate keys**, and add or remove many peers at once.
+- **Usage** per peer, with the history of deleted peers for 90 days.
 
-### 🎮 Interactive CLI (TUI)
-- **Smart Refresh**: Flicker-free interface updates using `tput` and `SIGWINCH` handling.
-- **System Transparency**: "About" screen explicitly lists all file paths.
-- **Auto-Init**: Bandwidth tracking and databases initialize automatically.
-- **Context Preservation**: Deep navigation menus that don't reset on refresh.
+### 🔥 Firewall
+You choose who controls the firewall:
+- **samnet**: SamNet-WG blocks incoming traffic except SSH, the VPN, the Web UI and the ports you open in the menu.
+- **external**: your own firewall (UFW, firewalld) stays in charge. SamNet-WG only opens the VPN port there.
+- **none**: SamNet-WG does not filter ports.
 
-### 🔥 Firewall Management
-- **Integrated Port Manager**: Manage open ports directly from the TUI (TCP/UDP support).
-- **Smart Detection**: Automatically detects and whitelists existing services (Web, DB, Monitoring) during install.
-- **Docker Compatible**: Runs safely alongside other containers without interfering with Docker networking.
-- **Mode Awareness**: Detects existing firewalls (UFW/iptables) and adapts automatically.
+It uses its own nftables tables, so the rules of Docker and other programs stay as they are.
 
-### 🌐 Management
-- **Sync Engine**: Edit files manually, use the CLI, or use the Web UI—it all stays in sync.
-- **Bandwidth Limits**: Enforce data caps per peer (e.g., "10GB/month").
-- **Visualizations**: ASCII graphs for bandwidth usage directly in the terminal.
-- **QR Codes**: Instant mobile client onboarding.
+### 🤝 Next to other software
+| On the same server | What SamNet-WG does |
+|:---|:---|
+| **UFW, firewalld** | Uses mode *external* by itself. Opens the VPN port there, and in firewalld trusts `wg0` |
+| **Docker** and its containers | Leaves their rules and published ports alone |
+| **Nginx, Apache** or anything on port 80 | The Web UI takes 8080, 8081, 8088 or 8880 instead |
+| **Another WireGuard tunnel** | Uses only `wg0`. Picks a free UDP port and a subnet that does not overlap |
+| **fail2ban** | Keeps running, its rules stay |
+| **SSH on another port** | Finds the real port and keeps it open |
+
+### 🧰 Operations
+- **Backup and restore** in one file, also on a new server. A backup is checked before anything is changed.
+- **Daily backup**, off by default: every night, keeps the last 7 or as many as you want.
+- **Repair**: running the installer again repairs the setup and keeps your settings and peers.
+- **Keeps what it finds**: an existing hand-made `wg0.conf` is adopted, peers included.
+- **Dynamic DNS**: DuckDNS, Cloudflare or your own webhook.
+- **HTTPS** for the Web UI with a Let's Encrypt certificate.
+- **Uninstall** removes only what SamNet-WG created, and offers a backup first.
+
+---
+
+## 🧭 How it works
+
+### The parts
+
+```mermaid
+flowchart TB
+    you([You])
+    subgraph server [Your server]
+        cli["samnet<br/>menu and command line"]
+        ui["Web UI<br/>nginx, port 80 or 443<br/><i>optional</i>"]
+        api["API<br/>Go, 127.0.0.1:8766"]
+        lock{{"one shared lock"}}
+        db[("Database<br/>samnet.db")]
+        conf["wg0.conf<br/>client files"]
+        wg["wg0<br/>WireGuard in the kernel"]
+    end
+    you -->|SSH| cli
+    you -->|browser| ui
+    ui --> api
+    cli --> lock
+    api --> lock
+    lock --> db
+    lock --> conf
+    lock --> wg
+```
+
+- The **database** is the reference. `wg0.conf`, the client files and the running interface follow it.
+- The terminal and the API change the same things. The **lock** makes one wait for the other, so nothing is overwritten.
+- The API runs in a container and also counts traffic, applies data limits, deletes expired peers and updates dynamic DNS. A cron job does the limits and expiry too, so they work when the API is off.
+
+### Where the traffic goes
+
+```mermaid
+flowchart LR
+    phone["Phone<br/>10.100.0.2"] ==>|"encrypted, UDP 51820"| wan["Server<br/>public address"]
+    wan --> wg0["wg0<br/>10.100.0.1"]
+    wg0 -->|"NAT: leaves with the<br/>server's address"| internet((Internet))
+    wg0 -->|VPN network| laptop["Laptop<br/>10.100.0.3"]
+```
+
+With a **split tunnel**, the phone sends only the networks you choose into the VPN. The rest uses its normal connection.
+
+### What happens when you add a peer
+
+```mermaid
+sequenceDiagram
+    actor You
+    participant S as samnet or API
+    participant D as Database
+    participant F as Files
+    participant W as wg0
+    You->>S: add "phone"
+    S->>S: take the lock, make keys
+    S->>D: find a free address, save the peer
+    S->>F: write phone.conf and wg0.conf
+    S->>W: add the peer, others stay connected
+    alt a step fails
+        S->>S: undo the earlier steps, say why
+    end
+    S-->>You: QR code
+```
+
+### The life of a peer
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> Active: add
+    Active --> Disabled: disable
+    Disabled --> Active: enable
+    Active --> Blocked: data limit reached
+    Blocked --> Active: new month, higher limit<br/>or usage reset
+    Active --> [*]: remove or expired
+    Disabled --> [*]: remove or expired
+    Blocked --> [*]: remove or expired
+```
+
+More detail: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 
 ---
 
@@ -106,11 +204,7 @@ Unlike standard scripts, SamNet-WG includes a **bi-directional sync engine**, en
 curl -sSL https://raw.githubusercontent.com/SamNet-dev/wg-orchestrator/main/install.sh | sudo bash
 ```
 
-This downloads SamNet-WG and launches the interactive setup wizard where you can:
-- Configure your VPN subnet
-- Choose Web UI or CLI-only mode  
-- Set up firewall rules
-- Create your first peer
+This downloads SamNet-WG to `/opt/samnet` and opens the menu. Choose `2` (Install / Repair), then the automatic or the step-by-step install.
 
 ### Manual Install
 
@@ -126,7 +220,13 @@ sudo ./samnet.sh
 curl -sSL https://raw.githubusercontent.com/SamNet-dev/wg-orchestrator/main/install.sh | sudo bash -s -- --zero-touch
 ```
 
-**Web UI Default Login:** `admin` / `changeme`
+This asks nothing and installs without the Web UI. You can turn the Web UI on later: `sudo samnet` → Advanced Tools → Web UI Settings.
+
+### Web UI login
+
+The user is `admin`. The installer creates a random password, shows it once at the end and saves it in `/root/.samnet-wg_initial_credentials`. Delete that file after your first login. For a new password: `sudo samnet --reset-password`.
+
+If you come from an older version and still use the password `changeme`, the Web UI asks you to change it at the next login.
 
 ---
 
@@ -138,115 +238,97 @@ curl -sSL https://raw.githubusercontent.com/SamNet-dev/wg-orchestrator/main/inst
 sudo samnet    # Launch main menu
 ```
 
+Mark a line with `↑` `↓` and press `Enter`, or press the key in brackets. `B` or `Esc` goes back. In lists you can also type a number, search with `/`, and mark several peers with the space bar in Bulk Remove. `3`, then `4` opens the peer list; every peer has a page with all its actions.
+
 | Key | Menu Option | Description |
 |:---:|-------------|-------------|
-| `1` | 📊 Status Dashboard | System overview & health |
-| `2` | 🔧 Install / Repair | Zero-touch setup & self-healing |
-| `3` | 👥 Peer Management | Create, list, limit, & edit peers |
-| `4` | 🔐 Security & Access | Audit logs, user roles |
-| `5` | 📈 Observability | Live stats, graphs, & logs |
-| `6` | ⚙️ Advanced Tools | Firewall diff, backup, dry-run |
-| `7` | 📖 About / Docs | System paths & project info |
-| `8` | 🗑️ Uninstall | Safe, scoped removal |
+| `1` | 📊 Status Dashboard | WireGuard, API, who is online, which peers need attention |
+| `2` | 🔧 Install / Repair | Automatic or guided install, repair |
+| `3` | 👥 Peer Management | Create, limit, disable, QR codes, backup |
+| `4` | 🔐 Security & Access | Firewall ports and rules, audit log |
+| `5` | 📈 Observability | Live traffic, health check, logs |
+| `6` | ⚙️ Advanced Tools | Diagnostics, DDNS, Web UI settings |
+| `7` | 📖 Docs / About | Version and file locations |
+| `8` | 🗑️ Uninstall | Remove SamNet-WG, with a backup first |
+| `9` | 📱 Client Guide | Set up phones and computers |
 | `Q` | 🚪 Quit | Exit the application |
 
-
-### Common Operations
+### Command Line
 
 ```bash
-# Add a new peer
-sudo samnet → Peers → Add Peer → Enter name → Scan QR
+sudo samnet peer add phone                       # new peer
+sudo samnet peer add guest --days 7 --limit 10   # deleted after 7 days, blocked after 10 GB
+sudo samnet peer add kid --limit 50 --monthly    # 50 GB per month
+sudo samnet peer set laptop --routes vpn         # split tunnel: only the VPN network
+sudo samnet peer set guest --days 30             # change the expiry; 0 = never
+sudo samnet peer set kid --reset-usage           # count from zero again; --total = no monthly restart
+sudo samnet peer qr phone                        # QR code for the WireGuard app
+sudo samnet peer show phone > phone.conf         # config file for a computer
+sudo samnet peer list                            # add --json for scripts
+sudo samnet peer disable phone                   # and: enable, rename, rotate, remove
 
-# Create temporary access (auto-expires)
-sudo samnet → Peers → Add Peer → Temporary → Set days
-
-# View live traffic
-sudo samnet → Observability → Traffic Stats
-
-# Uninstall securely
+sudo samnet --status                             # exit code 1 if the VPN is down
+sudo samnet backup                               # writes to /root/samnet-backups
+sudo samnet backup --auto on 14                  # every night, keep the last 14
+sudo samnet restore FILE
+sudo samnet --update                             # update to the latest version
 sudo samnet --uninstall
-
-# Update to latest version
-sudo samnet --update
 ```
+
+`samnet --help` lists everything. A command that fails returns exit code 1.
 
 ---
-
-## 🏗️ Architecture
-
-```
-┌─────────────────────────────────────────────────────────────────────────┐
-│                              SamNet-WG                                  │
-├─────────────────────────────────────────────────────────────────────────┤
-│                                                                         │
-│  ┌──────────────┐    ┌──────────────┐    ┌──────────────┐               │
-│  │   samnet.sh  │◄──►│   API (Go)   │◄──►│  UI (React)  │               │
-│  │   CLI / TUI  │    │  Port 8766   │    │  Port 8080   │               │
-│  └──────┬───────┘    └──────┬───────┘    └──────┬───────┘               │
-│         │                   │                   │                       │
-│         └─────────┬─────────┼───────────────────┘                       │
-│                   │         │ (Sync Engine)                             │
-│          ┌────────▼─────────▼────────┐                                  │
-│          │    State (SQLite + FS)    │                                  │
-│          │  /var/lib/samnet-wg/      │                                  │
-│          │  /opt/samnet/clients/     │                                  │
-│          └────────┬──────────────────┘                                  │
-│                   │                                                     │
-│          ┌────────▼────────┐                                            │
-│          │   WireGuard     │                                            │
-│          │   Kernel Mod    │                                            │
-│          └─────────────────┘                                            │
-│                                                                         │
-└─────────────────────────────────────────────────────────────────────────┘
-```
-
----
-
 
 ## 📁 File Locations
 
-We believe in full system transparency. Here is exactly where SamNet-WG stores its data:
-
 | Path | Description |
 |------|-------------|
-| `/opt/samnet/` | Main installation directory (scripts, binaries). |
-| `/opt/samnet/clients/` | Generated peer configuration files (`.conf`). |
-| `/var/lib/samnet-wg/` | SQLite database and persistent application state. |
-| `/var/log/samnet-wg/` | Application logs (rotated automatically). |
-| `/etc/wireguard/` | WireGuard interface configuration (`wg0.conf`). |
-| `/root/.samnet-wg_initial_credentials` | Initial admin credentials (delete after use). |
+| `/opt/samnet/` | The program. `/usr/local/bin/samnet` links to `samnet.sh` here. |
+| `/opt/samnet/clients/` | Client configs (`.conf`). They contain private keys. |
+| `/var/lib/samnet-wg/` | Database (`samnet.db`) and the key that encrypts stored private keys (`master.key`). |
+| `/etc/wireguard/` | WireGuard config (`wg0.conf`) and server keys. |
+| `/etc/samnet/`, `/etc/samnet-ports.nft` | Firewall script and rules. |
+| `/etc/cron.d/samnet-wg` | Checks expired peers and data limits every 5 minutes. |
+| `/root/samnet-backups/` | Backups. |
+| `/root/.samnet-wg_initial_credentials` | First Web UI password (delete after use). |
+
+Logs are in the system journal and in Docker: `journalctl -u wg-quick@wg0` and `docker logs samnet-wg-api`.
 
 ---
 
 ## 🔒 Security
 
-- **Argon2id** password hashing.
-- **CSRF tokens** on all state-changing API requests.
-- **Strict Input Validation** preventing "Ghost Peers" (0.0.0.0 IPs).
-- **Constant-time** auth comparisons.
-- **Docker Pruning Scoped** to `project=samnet-wg` labels to avoid touching your other containers.
+- The API listens on `127.0.0.1` only. The Web UI is the only part that other computers can reach.
+- In LAN mode the Web UI uses plain HTTP. Use it only in a network you trust, or through the VPN. Turn on HTTPS before you open it to the internet.
+- Passwords are stored as **Argon2id** hashes. Login attempts are limited, and an account is locked for a while after repeated wrong passwords.
+- Requests that change something need a **CSRF token**.
+- Private keys in the database are encrypted with `master.key`. The client files in `/opt/samnet/clients/` are not encrypted; only root can read them.
+- The API container runs as root with the `NET_ADMIN` capability on the host network, because it changes `wg0`.
+- A backup file contains all keys. Keep it as safe as a password.
 
 ---
 
 ## 📋 Requirements
 
-- **OS**: Debian 11+, Ubuntu 20.04+, Raspberry Pi OS
-- **RAM**: 512 MB minimum
-- **Disk**: 100 MB for CLI, 500 MB with Docker
-- **Network**: Public IP or port forwarding (UDP 51820)
+- **OS**: Debian, Ubuntu, Raspberry Pi OS and other Debian-based systems, or Rocky Linux, AlmaLinux, CentOS and Fedora. The installer stops on other systems. Tested on Ubuntu 24.04, Debian 12 and Rocky Linux 9.
+- **systemd**, and a kernel with WireGuard (5.6 or newer has it built in)
+- **Docker** for the API and the Web UI. The installer installs it.
+- **Network**: a public IP or port forwarding for the VPN port (UDP 51820 by default)
 
 ---
 
-## 🗺️ Roadmap
+## 🆕 What is new
 
-### ✅ Recently Shipped (v1.0.4)
+### v1.1.0
 
-| Feature | Description |
-|---------|-------------|
-| 🚀 **One-Line Install** | `curl -sSL ... \| bash` for instant deployment |
-| 🔄 **Auto-Update** | `samnet --update` to upgrade without reinstalling |
+- **New:** monthly data limits, split tunnel, changeable expiry dates, daily backups, a full command line, usage reset, Cloudflare DDNS and a Web UI port setting.
+- **Better terminal menu:** arrow keys, search, a page per peer with all actions, a dashboard that shows peers near their limit or end date. It fits small windows and no longer flickers.
+- **Safer peers:** the terminal and the API now share one lock and undo half-finished changes. Older versions could drop other peers from `wg0.conf` when one was deleted. The update puts them back.
+- **Safer server:** no default password, the API listens on `127.0.0.1` only, SSH stays open on any port, and firewall rules of other programs stay as they are.
+- **Backups** are checked before a restore changes anything.
+- **Rocky Linux, AlmaLinux and Fedora** can be installed.
 
-Stay tuned for updates!
+Update from an older version: `sudo samnet --update`, or run the install command again. Your peers, keys and settings stay, and devices keep their configs.
 
 ---
 
@@ -256,13 +338,14 @@ Stay tuned for updates!
 Contributions welcome!
 
 ```bash
-# Development setup
 git clone https://github.com/SamNet-dev/wg-orchestrator.git
 cd wg-orchestrator
 
-# Test changes in debug mode
-sudo ./samnet.sh --debug
+# Tests for samnet.sh. They run in containers and change nothing on your computer.
+tests/run.sh
 ```
+
+All tests: [docs/RELEASE_PLAYBOOK.md](docs/RELEASE_PLAYBOOK.md)
 
 ---
 

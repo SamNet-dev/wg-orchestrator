@@ -1,22 +1,18 @@
 # Build stage
-FROM golang:1.23-alpine AS builder
+FROM golang:1.26-alpine3.24 AS builder
 
 # Label for safe cleanup
 LABEL project=samnet-wg
 
-
-# Install build dependencies with retry
-RUN apk add --no-cache git build-base || (sleep 5 && apk add --no-cache git build-base) || (sleep 10 && apk add --no-cache git build-base)
 
 WORKDIR /build
 
 # Configure Go for reliable module downloads
 ENV GOPROXY=https://proxy.golang.org,direct
 ENV GOSUMDB=sum.golang.org
-ENV GOTOOLCHAIN=auto
 
 # Copy go mod files
-COPY go.mod go.sum* ./
+COPY go.mod go.sum ./
 
 # Download dependencies with retry logic
 RUN go mod download || \
@@ -27,14 +23,11 @@ RUN go mod download || \
 # Copy source
 COPY . .
 
-# Ensure all transitive dependencies are properly recorded
-RUN go mod tidy
-
-# Build with optimizations and security hardening
-RUN CGO_ENABLED=1 GOOS=linux go build -buildmode=pie -ldflags="-s -w" -o api main.go
+# Pure Go build (no C compiler needed). -mod=readonly: go.sum decides what goes in.
+RUN CGO_ENABLED=0 GOOS=linux go build -mod=readonly -trimpath -ldflags="-s -w" -o api .
 
 # Runtime stage
-FROM alpine:3.19
+FROM alpine:3.24
 
 # Scoped project label for cleanup
 LABEL project="samnet-wg"
@@ -53,7 +46,6 @@ WORKDIR /home/samnet
 
 # Copy binary from build stage
 COPY --from=builder /build/api ./
-COPY --from=builder /build/migrations ./migrations
 COPY entrypoint.sh ./
 
 # Set permissions
@@ -65,8 +57,8 @@ RUN chown -R samnet:samnet /home/samnet \
 
 EXPOSE 8766
 
-# Use /health/ready for actual validation
+# Use /health/ready for actual validation, on the address the API really listens on
 HEALTHCHECK --interval=15s --timeout=5s --retries=3 --start-period=30s \
-    CMD wget -q --spider http://localhost:8766/health/ready || exit 1
+    CMD wget -q -O /dev/null "http://${LISTEN_ADDR:-127.0.0.1}:${PORT:-8766}/health/ready" || exit 1
 
 CMD ["./entrypoint.sh"]

@@ -3,6 +3,7 @@ package worker
 import (
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -11,27 +12,27 @@ import (
 
 // SystemStats represents the live system metrics
 type SystemStats struct {
-	CPUPercent     float64 `json:"cpu_percent"`
-	RAMPercent     float64 `json:"ram_percent"`
-	RAMUsedMB      int64   `json:"ram_used_mb"`
-	RAMTotalMB     int64   `json:"ram_total_mb"`
-	NetworkRX      int64   `json:"network_rx_bps"`
-	NetworkTX      int64   `json:"network_tx_bps"`
-	CPUTempC       float64 `json:"cpu_temp_c"`
-	UptimeSeconds  int64   `json:"uptime_seconds"`
-	DiskPercent    float64 `json:"disk_percent"`
+	CPUPercent    float64 `json:"cpu_percent"`
+	RAMPercent    float64 `json:"ram_percent"`
+	RAMUsedMB     int64   `json:"ram_used_mb"`
+	RAMTotalMB    int64   `json:"ram_total_mb"`
+	NetworkRX     int64   `json:"network_rx_bps"`
+	NetworkTX     int64   `json:"network_tx_bps"`
+	CPUTempC      float64 `json:"cpu_temp_c"`
+	UptimeSeconds int64   `json:"uptime_seconds"`
+	DiskPercent   float64 `json:"disk_percent"`
 }
 
 var (
 	currentStats SystemStats
 	statsMutex   sync.RWMutex
-	
+
 	// Previous state for delta calculations
-	prevIdle   int64
-	prevTotal  int64
-	prevRX     int64
-	prevTX     int64
-	firstRun   = true
+	prevIdle  int64
+	prevTotal int64
+	prevRX    int64
+	prevTX    int64
+	firstRun  = true
 )
 
 // GetSystemStats returns the latest cached system stats safely
@@ -54,32 +55,23 @@ func collectStats() {
 
 	// 1. CPU Usage (Stateful calculation)
 	if data, err := os.ReadFile("/proc/stat"); err == nil {
-		lines := strings.Split(string(data), "\n")
-		if len(lines) > 0 {
-			fields := strings.Fields(lines[0])
-			if len(fields) >= 5 {
-				var user, nice, system, idle int64
-				fmt.Sscanf(fields[1], "%d", &user)
-				fmt.Sscanf(fields[2], "%d", &nice)
-				fmt.Sscanf(fields[3], "%d", &system)
-				fmt.Sscanf(fields[4], "%d", &idle)
-				
-				total := user + nice + system + idle
-				
-				if !firstRun {
-					deltaIdle := idle - prevIdle
-					deltaTotal := total - prevTotal
-					
-					if deltaTotal > 0 {
-						usage := 100.0 * (1.0 - float64(deltaIdle)/float64(deltaTotal))
-						newStats.CPUPercent = usage
-					}
-				}
-				
-				prevIdle = idle
-				prevTotal = total
+		line, _, _ := strings.Cut(string(data), "\n")
+		var total, idle int64
+		for i, f := range strings.Fields(line) {
+			// cpu user nice system idle iowait irq softirq steal; guest is part of user
+			if i == 0 || i > 8 {
+				continue
+			}
+			n, _ := strconv.ParseInt(f, 10, 64)
+			total += n
+			if i == 4 || i == 5 {
+				idle += n
 			}
 		}
+		if !firstRun && total > prevTotal {
+			newStats.CPUPercent = 100 * (1 - float64(idle-prevIdle)/float64(total-prevTotal))
+		}
+		prevIdle, prevTotal = idle, total
 	}
 
 	// 2. RAM Usage
@@ -104,33 +96,30 @@ func collectStats() {
 	if data, err := os.ReadFile("/proc/net/dev"); err == nil {
 		var totalRX, totalTX int64
 		for _, line := range strings.Split(string(data), "\n") {
-			line = strings.TrimSpace(line)
-			// Monitor common network interfaces: wg0, eth0, eno1, ens*, enp*
-			if strings.HasPrefix(line, "wg0:") || 
-			   strings.HasPrefix(line, "eth0:") || 
-			   strings.HasPrefix(line, "eno1:") || 
-			   strings.HasPrefix(line, "ens") || 
-			   strings.HasPrefix(line, "enp") {
-				fields := strings.Fields(line)
-				if len(fields) >= 10 {
-					var rx, tx int64
-					fmt.Sscanf(fields[1], "%d", &rx)
-					fmt.Sscanf(fields[9], "%d", &tx)
-					totalRX += rx
-					totalTX += tx
-				}
+			name, counters, ok := strings.Cut(strings.TrimSpace(line), ":")
+			fields := strings.Fields(counters)
+			if !ok || len(fields) < 9 || virtualIface(name) {
+				continue
 			}
+			rx, _ := strconv.ParseInt(fields[0], 10, 64)
+			tx, _ := strconv.ParseInt(fields[8], 10, 64)
+			totalRX += rx
+			totalTX += tx
 		}
-		
+
 		if !firstRun {
 			// Bytes per second (since ticker is 1s)
 			newStats.NetworkRX = totalRX - prevRX
 			newStats.NetworkTX = totalTX - prevTX
 			// Prevent negative spikes if counters reset
-			if newStats.NetworkRX < 0 { newStats.NetworkRX = 0 }
-			if newStats.NetworkTX < 0 { newStats.NetworkTX = 0 }
+			if newStats.NetworkRX < 0 {
+				newStats.NetworkRX = 0
+			}
+			if newStats.NetworkTX < 0 {
+				newStats.NetworkTX = 0
+			}
 		}
-		
+
 		prevRX = totalRX
 		prevTX = totalTX
 	}
@@ -180,6 +169,16 @@ func collectStats() {
 	statsMutex.Lock()
 	currentStats = newStats
 	statsMutex.Unlock()
-	
+
 	firstRun = false
+}
+
+// virtualIface skips interfaces whose traffic is already counted on a real one.
+func virtualIface(name string) bool {
+	for _, p := range []string{"lo", "wg", "docker", "br-", "veth", "virbr", "tun", "tap", "dummy", "ifb"} {
+		if strings.HasPrefix(name, p) {
+			return true
+		}
+	}
+	return false
 }

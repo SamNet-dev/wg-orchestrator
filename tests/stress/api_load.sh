@@ -1,34 +1,39 @@
 #!/bin/bash
-# docs/STRESS_TEST.md companion script
-# tests/stress/api_load.sh
+# Sends many requests to the API's public health endpoint and counts failures.
+# Usage: tests/stress/api_load.sh [number of requests]
+#        API_URL=http://127.0.0.1:9000 tests/stress/api_load.sh
 
-echo "Starting Stress Test against API..."
-# Requires 'vegeta' or similar. Using curl loop for basic stress if not present.
+URL="${API_URL:-http://127.0.0.1:${API_PORT:-8766}}/health/live"
+TOTAL="${1:-1000}"
 
-URL="http://127.0.0.1:8080/health/live"
+if ! [[ "$TOTAL" =~ ^[1-9][0-9]*$ ]]; then
+    echo "The number of requests must be a positive whole number." >&2
+    exit 2
+fi
 
-start_time=$(date +%s)
-requests=0
+echo "Sending $TOTAL requests to $URL ..."
+
+ok=0
 errors=0
+start=$(date +%s%N)
 
-for i in {1..1000}; do
-    code=$(curl -s -o /dev/null -w "%{http_code}" "$URL")
-    if [[ "$code" != "200" ]]; then
-        errors=$((errors+1))
-        echo -n "X"
+for ((i = 0; i < TOTAL; i++)); do
+    code=$(curl -s -o /dev/null --max-time 5 -w "%{http_code}" "$URL")
+    if [[ "$code" == "200" ]]; then
+        ok=$((ok + 1))
     else
-        requests=$((requests+1))
+        errors=$((errors + 1))
     fi
 done
 
-end_time=$(date +%s)
-duration=$((end_time - start_time))
+ms=$(( ($(date +%s%N) - start) / 1000000 ))
+[[ $ms -lt 1 ]] && ms=1
 
-echo ""
 echo "--------------------------------"
-echo "Results:"
-echo "Duration: ${duration}s"
-echo "Requests: $requests"
+echo "Duration: ${ms} ms"
+echo "OK:       $ok"
 echo "Errors:   $errors"
-echo "RPS:      $((requests / duration))"
+echo "RPS:      $((TOTAL * 1000 / ms))"
 echo "--------------------------------"
+
+[[ $errors -eq 0 ]]

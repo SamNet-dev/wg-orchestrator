@@ -2,19 +2,11 @@ package handler
 
 import (
 	"database/sql"
-	"encoding/binary"
-	"encoding/json"
-	"fmt"
 	"net"
 	"net/http"
-	"strings"
 
-	"github.com/SamNet-dev/wg-orchestrator/services/api/internal/config"
 	"github.com/SamNet-dev/wg-orchestrator/services/api/internal/middleware"
-	"os"
-	"path/filepath"
-	"regexp"
-	"strconv"
+	"github.com/SamNet-dev/wg-orchestrator/services/api/internal/wgconf"
 )
 
 // SubnetPreset represents a predefined subnet option
@@ -29,15 +21,16 @@ type SubnetPreset struct {
 
 // SubnetConfig represents the current subnet configuration
 type SubnetConfig struct {
-	CurrentCIDR     string `json:"current_cidr"`
-	CurrentPreset   string `json:"current_preset,omitempty"`
-	MaxPeers        int    `json:"max_peers"`
-	UsedPeers       int    `json:"used_peers"`
-	AvailablePeers  int    `json:"available_peers"`
-	GatewayIP       string `json:"gateway_ip"`
-	ServerIP        string `json:"server_ip"`
-	FirstPeerIP     string `json:"first_peer_ip"`
-	LastPeerIP      string `json:"last_peer_ip"`
+	Subnet         string `json:"subnet"`
+	CurrentCIDR    string `json:"current_cidr"`
+	CurrentPreset  string `json:"current_preset,omitempty"`
+	MaxPeers       int    `json:"max_peers"`
+	UsedPeers      int    `json:"used_peers"`
+	AvailablePeers int    `json:"available_peers"`
+	GatewayIP      string `json:"gateway_ip"`
+	ServerIP       string `json:"server_ip"`
+	FirstPeerIP    string `json:"first_peer_ip"`
+	LastPeerIP     string `json:"last_peer_ip"`
 }
 
 // SubnetHelp provides explanations for subnet selection
@@ -201,14 +194,13 @@ var StandardCIDROptions = []string{"/20", "/21", "/22", "/23", "/24", "/25", "/2
 // GetSubnetPresets returns available subnet presets with help
 func GetSubnetPresets(db *sql.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"size_presets":    SubnetPresetsBySize,
-			"pool_presets":    IPPoolPresets,
-			"standard_cidrs":  StandardCIDROptions,
-			"custom_allowed":  true,
-			"custom_pattern":  "^(10|172\\.(1[6-9]|2[0-9]|3[01])|192\\.168)\\.[0-9]+\\.[0-9]+/[0-9]+$",
-			"help":            SubnetHelp,
+		reply(w, http.StatusOK, map[string]any{
+			"size_presets":   SubnetPresetsBySize,
+			"pool_presets":   IPPoolPresets,
+			"standard_cidrs": StandardCIDROptions,
+			"custom_allowed": true,
+			"custom_pattern": "^(10|172\\.(1[6-9]|2[0-9]|3[01])|192\\.168)\\.[0-9]+\\.[0-9]+/[0-9]+$",
+			"help":           SubnetHelp,
 		})
 	}
 }
@@ -216,401 +208,118 @@ func GetSubnetPresets(db *sql.DB) http.HandlerFunc {
 // GetCurrentSubnet returns the current subnet configuration
 func GetCurrentSubnet(db *sql.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		config := getCurrentSubnetConfig(db)
-		
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(config)
+		cfg, err := currentSubnet(db)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		reply(w, http.StatusOK, cfg)
 	}
 }
 
-func getCurrentSubnetConfig(db *sql.DB) SubnetConfig {
-	syncSubnetWithFiles(db)
-	var cidr string
-	err := db.QueryRow("SELECT value FROM system_config WHERE key='subnet_cidr'").Scan(&cidr)
-	if err != nil || cidr == "" {
-		cidr = "10.100.0.0/24" // Default
+func currentSubnet(db *sql.DB) (SubnetConfig, error) {
+	subnet := wgconf.Subnet(db)
+	cidr := subnet.String()
+	preset := "custom"
+	for _, p := range SubnetPresets {
+		if p.CIDR == cidr {
+			preset = p.ID
+			break
+		}
 	}
-
-	var preset string
-	db.QueryRow("SELECT value FROM system_config WHERE key='subnet_preset'").Scan(&preset)
-
-	var peerCount int
-	db.QueryRow("SELECT COUNT(*) FROM peers").Scan(&peerCount)
-
-	maxPeers := CalculateMaxPeers(cidr)
-	
-
-	
-	gateway, server, firstPeer, lastPeer := calculateIPRanges(cidr, maxPeers)
-
+	var used int
+	if err := db.QueryRow("SELECT COUNT(*) FROM peers").Scan(&used); err != nil {
+		return SubnetConfig{}, err
+	}
+	server, first, last := wgconf.SubnetHosts(subnet)
+	size := CalculateMaxPeers(cidr)
 	return SubnetConfig{
+		Subnet:         cidr,
 		CurrentCIDR:    cidr,
 		CurrentPreset:  preset,
-		MaxPeers:       maxPeers,
-		UsedPeers:      peerCount,
-
-		AvailablePeers: maxPeers - peerCount - 1, // -1 for Gateway IP
-		GatewayIP:      gateway,
+		MaxPeers:       size,
+		UsedPeers:      used,
+		AvailablePeers: max(0, size-used-1), // the server uses one address
+		GatewayIP:      server,
 		ServerIP:       server,
-		FirstPeerIP:    firstPeer,
-		LastPeerIP:     lastPeer,
-	}
+		FirstPeerIP:    first,
+		LastPeerIP:     last,
+	}, nil
 }
 
-// ConfigureSubnetRequest is the request body for subnet configuration
-type ConfigureSubnetRequest struct {
-	Preset     string `json:"preset,omitempty"`
-	CustomCIDR string `json:"custom_cidr,omitempty"`
-}
-
-// ConfigureSubnet sets the VPN subnet (admin only)
+// ConfigureSubnet changes the VPN subnet (admin only)
 func ConfigureSubnet(db *sql.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		// Admin authorization check
-		role := middleware.GetUserRole(r)
-		if role != "admin" {
-			http.Error(w, "Admin access required", http.StatusForbidden)
+		if middleware.GetUserRole(r) != "admin" {
+			fail(w, &wgconf.Error{Status: http.StatusForbidden, Msg: "Admin access required."})
 			return
 		}
-
-		var req ConfigureSubnetRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, "Invalid request body", http.StatusBadRequest)
+		var req struct {
+			Preset     string `json:"preset"`
+			CustomCIDR string `json:"custom_cidr"`
+			Subnet     string `json:"subnet"` // same as custom_cidr
+		}
+		if !readBody(w, r, &req) {
 			return
 		}
-
-		var targetCIDR string
-		var presetName string
-
-		// Check if using preset
-		if req.Preset != "" {
-			for _, preset := range SubnetPresets {
-				if preset.ID == req.Preset {
-					targetCIDR = preset.CIDR
-					presetName = preset.ID
-					break
+		cidr := req.CustomCIDR
+		if cidr == "" {
+			cidr = req.Subnet
+		}
+		if cidr == "" {
+			for _, p := range SubnetPresets {
+				if p.ID == req.Preset {
+					cidr = p.CIDR
 				}
 			}
-			if targetCIDR == "" {
-				http.Error(w, "Unknown preset: "+req.Preset, http.StatusBadRequest)
-				return
-			}
-		} else if req.CustomCIDR != "" {
-			// Validate custom CIDR
-			if err := validateCIDR(req.CustomCIDR); err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
-				return
-			}
-			targetCIDR = req.CustomCIDR
-			presetName = "custom"
-		} else {
-			http.Error(w, "Either preset or custom_cidr required", http.StatusBadRequest)
+		}
+		if cidr == "" {
+			badRequest(w, "Choose a preset or enter a subnet like 10.100.0.0/24.")
 			return
 		}
-
-		// Check if subnet change is safe (no existing peers in different range)
-		var peerCount int
-		db.QueryRow("SELECT COUNT(*) FROM peers").Scan(&peerCount)
-		if peerCount > 0 {
-			// Check if existing peers fit in new subnet
-			maxPeers := CalculateMaxPeers(targetCIDR)
-			if peerCount > maxPeers {
-				http.Error(w, fmt.Sprintf("Cannot shrink subnet: %d existing peers exceed new limit of %d", peerCount, maxPeers), http.StatusConflict)
-				return
-			}
-
-			// Check if any peer IPs would be outside new range
-			var currentCIDR string
-			db.QueryRow("SELECT value FROM system_config WHERE key='subnet_cidr'").Scan(&currentCIDR)
-			if currentCIDR != targetCIDR && !isCompatibleSubnetChange(currentCIDR, targetCIDR) {
-				http.Error(w, "Subnet change requires peer reallocation. Existing peers have IPs outside new range.", http.StatusConflict)
-				return
-			}
+		if err := wgconf.ChangeSubnet(db, cidr); err != nil {
+			fail(w, err)
+			return
 		}
-
-		// Store configuration with proper transaction handling
-		tx, err := db.Begin()
+		logAction(db, r, "CONFIGURE_SUBNET", "system", "Subnet "+cidr)
+		cfg, err := currentSubnet(db)
 		if err != nil {
-			http.Error(w, "Database error", http.StatusInternalServerError)
+			fail(w, err)
 			return
 		}
-		defer tx.Rollback() // Safe to call after Commit
-
-		if _, err := tx.Exec("INSERT OR REPLACE INTO system_config (key, value) VALUES ('subnet_cidr', ?)", targetCIDR); err != nil {
-			http.Error(w, "Failed to save subnet", http.StatusInternalServerError)
-			return
-		}
-		if _, err := tx.Exec("INSERT OR REPLACE INTO system_config (key, value) VALUES ('subnet_preset', ?)", presetName); err != nil {
-			http.Error(w, "Failed to save preset", http.StatusInternalServerError)
-			return
-		}
-		
-		// Reset IP pool if subnet changed and no peers exist
-		var oldCIDR string
-		db.QueryRow("SELECT value FROM system_config WHERE key='subnet_cidr'").Scan(&oldCIDR)
-		if oldCIDR != targetCIDR && peerCount == 0 {
-			tx.Exec("DELETE FROM ip_pool")
-		}
-		
-		if err := tx.Commit(); err != nil {
-			http.Error(w, "Failed to commit changes", http.StatusInternalServerError)
-			return
-		}
-
-		// Audit log - use middleware's GetClientIP and GetRequestID
-		clientIP := middleware.GetClientIP(r)
-		requestID := middleware.GetRequestID(r)
-		db.Exec("INSERT INTO audit_logs (user_id, action, target, details, ip_address, request_id) VALUES (?, 'CONFIGURE_SUBNET', 'system', ?, ?, ?)",
-			middleware.GetUserID(r), fmt.Sprintf("Changed subnet to %s (preset: %s)", targetCIDR, presetName), clientIP, requestID)
-
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(getCurrentSubnetConfig(db))
+		reply(w, http.StatusOK, cfg)
 	}
 }
 
-// validateCIDR validates a custom CIDR
-func validateCIDR(cidr string) error {
-	ip, ipNet, err := net.ParseCIDR(cidr)
-	if err != nil {
-		return fmt.Errorf("invalid CIDR format: %s", cidr)
-	}
-
-	// Must be private IP range
-	ip4 := ip.To4()
-	if ip4 == nil {
-		return fmt.Errorf("IPv4 only supported")
-	}
-
-	if !isPrivateIPRange(ip4) {
-		return fmt.Errorf("CIDR must be in private IP range (10.x, 172.16-31.x, 192.168.x)")
-	}
-
-	// Validate prefix length
-	ones, _ := ipNet.Mask.Size()
-	if ones < 16 || ones > 30 {
-		return fmt.Errorf("prefix must be between /16 and /30")
-	}
-
-	return nil
-}
-
-func isPrivateIPRange(ip net.IP) bool {
-	private := []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"}
-	for _, cidr := range private {
-		_, ipNet, _ := net.ParseCIDR(cidr)
-		if ipNet.Contains(ip) {
-			return true
-		}
-	}
-	return false
-}
-
+// CalculateMaxPeers returns the number of usable addresses, the server's included
 func CalculateMaxPeers(cidr string) int {
 	_, ipNet, err := net.ParseCIDR(cidr)
 	if err != nil {
 		return 254 // Default /24
 	}
-
 	ones, bits := ipNet.Mask.Size()
-	hostBits := bits - ones
-	
-	// Total IPs - 2 (network + broadcast)
-	// We do not subtract the gateway here to align with standard subnet sizing (e.g., /24 = 254)
-	return (1 << hostBits) - 2
-}
-
-func calculateIPRanges(cidr string, maxPeers int) (gateway, server, firstPeer, lastPeer string) {
-	ip, ipNet, err := net.ParseCIDR(cidr)
-	if err != nil {
-		return "10.100.0.1", "10.100.0.1", "10.100.0.2", "10.100.0.254"
-	}
-
-	ip4 := ip.To4()
-	base := binary.BigEndian.Uint32(ip4)
-
-	gatewayIP := make(net.IP, 4)
-	binary.BigEndian.PutUint32(gatewayIP, base+1)
-	gateway = gatewayIP.String()
-	server = gateway // Server uses gateway IP
-
-	firstIP := make(net.IP, 4)
-	binary.BigEndian.PutUint32(firstIP, base+2)
-	firstPeer = firstIP.String()
-
-	// Calculate last usable IP
-	ones, bits := ipNet.Mask.Size()
-	hostBits := bits - ones
-	lastOffset := uint32((1 << hostBits) - 2) // -1 for broadcast, -1 for 0-index
-	
-	lastIP := make(net.IP, 4)
-	binary.BigEndian.PutUint32(lastIP, base+lastOffset)
-	lastPeer = lastIP.String()
-
-	return
-}
-
-func isCompatibleSubnetChange(oldCIDR, newCIDR string) bool {
-	// Check if new subnet contains old subnet (expansion is safe)
-	_, oldNet, _ := net.ParseCIDR(oldCIDR)
-	_, newNet, _ := net.ParseCIDR(newCIDR)
-	
-	if oldNet == nil || newNet == nil {
-		return false
-	}
-
-	oldOnes, _ := oldNet.Mask.Size()
-	newOnes, _ := newNet.Mask.Size()
-
-	// New subnet is larger (smaller prefix = more hosts)
-	if newOnes < oldOnes {
-		// Check if base networks match
-		return newNet.Contains(oldNet.IP)
-	}
-
-	return false
-}
-
-// AllocateIP finds the first available IP or validates a requested one
-func AllocateIP(tx *sql.Tx, requestedIP string) (string, error) {
-	var cidr string
-	err := tx.QueryRow("SELECT value FROM system_config WHERE key='subnet_cidr'").Scan(&cidr)
-	if err != nil || cidr == "" {
-		cidr = "10.100.0.0/24"
-	}
-
-	ip, ipNet, err := net.ParseCIDR(cidr)
-	if err != nil {
-		return "", fmt.Errorf("invalid subnet CIDR: %w", err)
-	}
-
-	ip4 := ip.To4()
-	base := binary.BigEndian.Uint32(ip4)
-
-
-
-	rows, err := tx.Query("SELECT allowed_ips FROM peers")
-	if err != nil {
-		return "", fmt.Errorf("failed to query used IPs: %w", err)
-	}
-	defer rows.Close()
-
-	usedIPs := make(map[uint32]bool)
-	for rows.Next() {
-		var aip string
-
-		if err := rows.Scan(&aip); err == nil {
-			parts := strings.Split(aip, "/")
-			parsed := net.ParseIP(parts[0]).To4()
-			if parsed != nil {
-				usedIPs[binary.BigEndian.Uint32(parsed)] = true
-			}
-		}
-	}
-
-	// 2. Discover used IPs from Filesystem (to be CLI-aware)
-	cfg := config.Get()
-	if cfg.ClientsDir != "" {
-		files, _ := os.ReadDir(cfg.ClientsDir)
-		for _, f := range files {
-			if !f.IsDir() && strings.HasSuffix(f.Name(), ".conf") {
-				path := filepath.Join(cfg.ClientsDir, f.Name())
-				if content, err := os.ReadFile(path); err == nil {
-					// Regex to find "Address = X.X.X.X/YY"
-					re := regexp.MustCompile(`(?i)Address\s*=\s*([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)`)
-					match := re.FindStringSubmatch(string(content))
-					if len(match) > 1 {
-						if parsed := net.ParseIP(match[1]).To4(); parsed != nil {
-							usedIPs[binary.BigEndian.Uint32(parsed)] = true
-						}
-					}
-				}
-			}
-		}
-	}
-
-	// 3. Detect server's actual IP from wg0.conf
-	serverIP := base + 1 // Fallback
-	if content, err := os.ReadFile(cfg.WGConfigPath); err == nil {
-		re := regexp.MustCompile(`(?i)Address\s*=\s*([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)`)
-		match := re.FindStringSubmatch(string(content))
-		if len(match) > 1 {
-			if parsed := net.ParseIP(match[1]).To4(); parsed != nil {
-				serverIP = binary.BigEndian.Uint32(parsed)
-			}
-		}
-	}
-	usedIPs[serverIP] = true
-
-
-
-	ones, bits := ipNet.Mask.Size()
-	maxOffset := uint32(1 << (bits - ones))
-
-	// If an IP was specifically requested, validate it
-	if requestedIP != "" {
-		reqIP := net.ParseIP(requestedIP).To4()
-		if reqIP == nil {
-			// Try as an octet
-			if octet, err := strconv.Atoi(requestedIP); err == nil && octet > 0 && octet < 255 {
-				reqIP = make(net.IP, 4)
-				binary.BigEndian.PutUint32(reqIP, base+uint32(octet))
-			} else {
-				return "", fmt.Errorf("invalid requested IP: %s", requestedIP)
-			}
-		}
-		
-		reqVal := binary.BigEndian.Uint32(reqIP)
-		if !ipNet.Contains(reqIP) {
-			return "", fmt.Errorf("requested IP %s is not in subnet %s", reqIP.String(), cidr)
-		}
-		if reqVal == base || reqVal == base+maxOffset-1 {
-			return "", fmt.Errorf("requested IP %s is a network or broadcast address", reqIP.String())
-		}
-		if usedIPs[reqVal] {
-			return "", fmt.Errorf("requested IP %s is already in use", reqIP.String())
-		}
-		return fmt.Sprintf("%s/%d", reqIP.String(), ones), nil
-	}
-
-	// Find first free IP: skip network (0) and broadcast. offset 1 is server. 
-	// We'll scan from 1 and skip anything in usedIPs (which now includes server)
-	for offset := uint32(1); offset < maxOffset-1; offset++ {
-		target := base + offset
-		if !usedIPs[target] {
-			targetIP := make(net.IP, 4)
-			binary.BigEndian.PutUint32(targetIP, target)
-			return fmt.Sprintf("%s/%d", targetIP.String(), ones), nil
-		}
-	}
-
-	return "", fmt.Errorf("subnet %s is full", cidr)
+	return max(1, 1<<(bits-ones)-2)
 }
 
 // SubnetStats returns subnet usage statistics
 func SubnetStats(db *sql.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		syncSubnetWithFiles(db)
-		config := getCurrentSubnetConfig(db)
-		
-		// Calculate usage percentage
-		usagePercent := float64(config.UsedPeers) / float64(config.MaxPeers) * 100
-
-		stats := map[string]interface{}{
-			"subnet":           config.CurrentCIDR,
-			"current_cidr":     config.CurrentCIDR, // Support both field names for UI robustness
-			"preset":           config.CurrentPreset,
-			"total_capacity":   config.MaxPeers,
-			"used":             config.UsedPeers,
-			"available":        config.AvailablePeers,
-			"usage_percent":    usagePercent,
-			"near_exhaustion":  usagePercent > 80,
-			"exhausted":        config.AvailablePeers == 0,
+		c, err := currentSubnet(db)
+		if err != nil {
+			fail(w, err)
+			return
 		}
-
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(stats)
+		usage := float64(c.UsedPeers) / float64(max(1, c.MaxPeers-1)) * 100
+		reply(w, http.StatusOK, map[string]any{
+			"subnet":          c.CurrentCIDR,
+			"current_cidr":    c.CurrentCIDR,
+			"preset":          c.CurrentPreset,
+			"total_capacity":  c.MaxPeers,
+			"used":            c.UsedPeers,
+			"available":       c.AvailablePeers,
+			"usage_percent":   usage,
+			"near_exhaustion": usage > 80,
+			"exhausted":       c.AvailablePeers == 0,
+		})
 	}
 }
-
-// Note: GetClientIP removed - use middleware.GetClientIP instead for consistency
-// This ensures all IP extraction uses the same trusted proxy validation logic

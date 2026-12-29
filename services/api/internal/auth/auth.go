@@ -15,7 +15,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/SamNet-dev/wg-orchestrator/services/api/internal/config"
@@ -81,13 +82,36 @@ func getEnvIntOrDefault(key string, defaultVal int) int {
 	return defaultVal
 }
 
-// DummyHash is used for constant-time auth to prevent username enumeration
-var DummyHash string
+// dummyHash is checked when the user does not exist, so the answer takes as long
+// as for a real user. Built on first use: the -encrypt/-decrypt tools do not need it.
+var dummyHash = sync.OnceValue(func() string {
+	salt := make([]byte, saltLen)
+	return encodeHash(salt, make([]byte, keyLen))
+})
 
-func init() {
-	// Pre-compute a dummy hash to use when user doesn't exist
-	// This ensures consistent timing regardless of user existence
-	DummyHash, _ = HashPassword("dummy_password_for_timing_safety")
+// ErrBusy means too many password checks are already waiting
+var ErrBusy = errors.New("too many password checks in progress")
+
+// One hash needs 64 MB, so only a few run at once and the queue is short.
+// Without this a burst of logins could use up the server's memory.
+const (
+	maxParallelHashes = 2
+	maxWaitingHashes  = 40
+)
+
+var (
+	hashSlots   = make(chan struct{}, maxParallelHashes)
+	hashWaiting atomic.Int32
+)
+
+func argon2Key(password string, salt []byte, time, mem uint32, threads uint8) ([]byte, error) {
+	defer hashWaiting.Add(-1)
+	if hashWaiting.Add(1) > maxWaitingHashes+maxParallelHashes {
+		return nil, ErrBusy
+	}
+	hashSlots <- struct{}{}
+	defer func() { <-hashSlots }()
+	return argon2.IDKey([]byte(password), salt, time, mem, threads, keyLen), nil
 }
 
 func VerifyPassword(encodedHash, password string) (bool, error) {
@@ -117,7 +141,10 @@ func VerifyPassword(encodedHash, password string) (bool, error) {
 		return false, err
 	}
 
-	newHash := argon2.IDKey([]byte(password), salt, uint32(time), uint32(mem), uint8(thr), keyLen)
+	newHash, err := argon2Key(password, salt, uint32(time), uint32(mem), uint8(thr))
+	if err != nil {
+		return false, err
+	}
 
 	if subtle.ConstantTimeCompare(decodedHash, newHash) == 1 {
 		return true, nil
@@ -129,9 +156,9 @@ func VerifyPassword(encodedHash, password string) (bool, error) {
 // Call this even when user doesn't exist to prevent username enumeration.
 func VerifyPasswordConstantTime(encodedHash, password string, userExists bool) (bool, error) {
 	if !userExists {
-		// Run verification against dummy hash to maintain constant timing
-		VerifyPassword(DummyHash, password)
-		return false, nil
+		// The result is always false, but ErrBusy must look the same as for a real user
+		_, err := VerifyPassword(dummyHash(), password)
+		return false, err
 	}
 	return VerifyPassword(encodedHash, password)
 }
@@ -147,11 +174,18 @@ func HashPassword(password string) (string, error) {
 		return "", err
 	}
 
-	hash := argon2.IDKey([]byte(password), salt, uint32(argon2TimeCost), argon2Memory, argon2Threads, keyLen)
+	hash, err := argon2Key(password, salt, uint32(argon2TimeCost), argon2Memory, argon2Threads)
+	if err != nil {
+		return "", err
+	}
+	return encodeHash(salt, hash), nil
+}
+
+func encodeHash(salt, hash []byte) string {
 	b64Salt := base64.RawStdEncoding.EncodeToString(salt)
 	b64Hash := base64.RawStdEncoding.EncodeToString(hash)
 
-	return fmt.Sprintf("$argon2id$v=19$m=%d,t=%d,p=%d$%s$%s", argon2Memory, argon2TimeCost, argon2Threads, b64Salt, b64Hash), nil
+	return fmt.Sprintf("$argon2id$v=19$m=%d,t=%d,p=%d$%s$%s", argon2Memory, argon2TimeCost, argon2Threads, b64Salt, b64Hash)
 }
 
 // MaxSessionsPerUser limits concurrent sessions to prevent credential stuffing
@@ -160,44 +194,33 @@ const MaxSessionsPerUser = 5
 // SessionTokenBytes is the entropy for session tokens (384 bits = quantum resistant)
 const SessionTokenBytes = 48
 
-func CreateSession(db *sql.DB, userID int) (string, error) {
-	var oldSessionIDs []int
-	rows, err := db.Query(`
-		SELECT id FROM sessions 
-		WHERE user_id = ? 
-		ORDER BY created_at DESC 
-		LIMIT -1 OFFSET ?`, userID, MaxSessionsPerUser-1)
-	if err == nil {
-		defer rows.Close()
-		for rows.Next() {
-			var id int
-			if rows.Scan(&id) == nil {
-				oldSessionIDs = append(oldSessionIDs, id)
-			}
-		}
-		for _, id := range oldSessionIDs {
-			db.Exec("DELETE FROM sessions WHERE id = ?", id)
-		}
-	}
+// SessionLifetime is how long a login lasts
+const SessionLifetime = 12 * time.Hour
 
+func CreateSession(db *sql.DB, userID int) (string, error) {
 	tokenBytes := make([]byte, SessionTokenBytes)
-	rand.Read(tokenBytes)
+	if _, err := rand.Read(tokenBytes); err != nil {
+		return "", err
+	}
 	token := base64.URLEncoding.EncodeToString(tokenBytes)
 
-	hash := sha256.Sum256([]byte(token))
-	tokenHash := hex.EncodeToString(hash[:])
+	tx, err := db.Begin()
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
 
-	expiry := time.Now().Add(12 * time.Hour)
-	_, err = db.Exec("INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
-		tokenHash, userID, time.Now(), expiry)
-
-	return token, err
-}
-
-// InvalidateAllSessions clears all sessions for a user (for password change, logout everywhere)
-func InvalidateAllSessions(db *sql.DB, userID int) error {
-	_, err := db.Exec("DELETE FROM sessions WHERE user_id = ?", userID)
-	return err
+	now := time.Now().UTC()
+	if _, err := tx.Exec("INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
+		HashToken(token), userID, now.Format(time.DateTime), now.Add(SessionLifetime).Format(time.DateTime)); err != nil {
+		return "", err
+	}
+	// Drop the oldest sessions over the limit
+	if _, err := tx.Exec(`DELETE FROM sessions WHERE user_id = ? AND id NOT IN (
+		SELECT id FROM sessions WHERE user_id = ? ORDER BY id DESC LIMIT ?)`, userID, userID, MaxSessionsPerUser); err != nil {
+		return "", err
+	}
+	return token, tx.Commit()
 }
 
 func HashToken(token string) string {
@@ -233,7 +256,7 @@ func Encrypt(plaintext string) (string, error) {
 
 // Decrypt decrypts data using AES-256-GCM and the master key.
 func Decrypt(encoded string) (string, error) {
-	key, err := GetMasterKey()
+	key, err := readMasterKey() // never creates one: a new key cannot decrypt anything
 	if err != nil {
 		return "", err
 	}
@@ -267,56 +290,52 @@ func Decrypt(encoded string) (string, error) {
 	return string(plaintext), nil
 }
 
-// GetMasterKey loads or generates the master key with file locking to prevent race conditions.
-// Uses atomic write pattern: write to temp file, then rename.
+// readMasterKey returns an error for a missing, unreadable or wrong-size key
+func readMasterKey() ([]byte, error) {
+	path := config.Get().MasterKeyPath
+	key, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read master key: %w", err)
+	}
+	if len(key) != 32 {
+		return nil, fmt.Errorf("master key %s has %d bytes, expected 32: restore it from a backup", path, len(key))
+	}
+	return key, nil
+}
+
+// GetMasterKey loads the master key and creates it only if the file does not exist.
+// An existing file is never replaced: that would make all stored peer keys unreadable.
 func GetMasterKey() ([]byte, error) {
-	masterKeyPath := config.Get().MasterKeyPath
-	dir := filepath.Dir(masterKeyPath)
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	key, err := readMasterKey()
+	if !errors.Is(err, os.ErrNotExist) {
+		return key, err
+	}
+
+	path := config.Get().MasterKeyPath
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return nil, fmt.Errorf("failed to create key directory: %w", err)
 	}
-
-	if data, err := os.ReadFile(masterKeyPath); err == nil && len(data) == 32 {
-		return data, nil
-	}
-
-	// Use file locking to prevent race condition
-	lockPath := masterKeyPath + ".lock"
-	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".master.key.*") // mode 0600
 	if err != nil {
-		return nil, fmt.Errorf("failed to create lock file: %w", err)
+		return nil, fmt.Errorf("failed to create master key: %w", err)
 	}
-	defer lockFile.Close()
-	defer os.Remove(lockPath)
+	defer os.Remove(tmp.Name())
+	defer tmp.Close()
 
-	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
-		return nil, fmt.Errorf("failed to acquire lock: %w", err)
-	}
-	defer syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
-
-	// Double-check if another process created the key while we waited for lock
-	if data, err := os.ReadFile(masterKeyPath); err == nil && len(data) == 32 {
-		return data, nil
-	}
-
-	key := make([]byte, 32)
+	key = make([]byte, 32)
 	if _, err := rand.Read(key); err != nil {
 		return nil, fmt.Errorf("failed to generate key: %w", err)
 	}
-
-	tmpPath := masterKeyPath + ".tmp"
-	if err := os.WriteFile(tmpPath, key, 0600); err != nil {
-		return nil, fmt.Errorf("failed to write temp key: %w", err)
+	if _, err := tmp.Write(key); err != nil {
+		return nil, fmt.Errorf("failed to write master key: %w", err)
 	}
-	if err := os.Rename(tmpPath, masterKeyPath); err != nil {
-		os.Remove(tmpPath)
-		return nil, fmt.Errorf("failed to rename key file: %w", err)
+	if err := tmp.Sync(); err != nil {
+		return nil, fmt.Errorf("failed to write master key: %w", err)
 	}
 
-	// Explicitly enforce permissions after rename (some filesystems don't preserve)
-	if err := os.Chmod(masterKeyPath, 0600); err != nil {
-		return nil, fmt.Errorf("failed to set key permissions: %w", err)
+	// Link fails if another process was faster; then its key is the one to use
+	if err := os.Link(tmp.Name(), path); err != nil && !errors.Is(err, os.ErrExist) {
+		return nil, fmt.Errorf("failed to save master key: %w", err)
 	}
-
-	return key, nil
+	return readMasterKey()
 }
